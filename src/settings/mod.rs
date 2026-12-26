@@ -910,7 +910,7 @@ impl SettingsHost {
             self.draw_text(
                 &rt,
                 &brush,
-                "OneRing 0.2",
+                concat!("OneRing ", env!("CARGO_PKG_VERSION")),
                 &self.fmt_small(),
                 D2D_RECT_F { left: 20.0, top: log_h - 32.0, right: SIDEBAR_W - 12.0, bottom: log_h - 12.0 },
                 pal.muted,
