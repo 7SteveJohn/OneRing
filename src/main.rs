@@ -8,10 +8,13 @@ mod launcher;
 mod modules;
 mod polar;
 mod quick_search;
+mod recommendations;
 mod search_overlay;
 mod settings;
 mod stacky;
 mod tray;
+mod update_window;
+mod updater;
 mod win32;
 
 use crate::config::{
@@ -39,8 +42,12 @@ use crate::settings::{
 };
 use crate::tray::{
     is_autostart_enabled, set_autostart_enabled, show_tray_context_menu, TrayController,
-    TRAY_CMD_AUTOSTART, TRAY_CMD_OPEN_SETTINGS, TRAY_CMD_QUIT, TRAY_CMD_TOGGLE_OVERLAY,
-    TRAY_CMD_TOGGLE_PAUSE, TRAY_CMD_TOGGLE_STACKY, WM_ONERING_TRAY,
+    TRAY_CMD_AUTOSTART, TRAY_CMD_CHECK_UPDATE, TRAY_CMD_OPEN_SETTINGS, TRAY_CMD_QUIT,
+    TRAY_CMD_TOGGLE_OVERLAY, TRAY_CMD_TOGGLE_PAUSE, TRAY_CMD_TOGGLE_STACKY, WM_ONERING_TRAY,
+};
+use crate::update_window::{
+    destroy_update_window, init_update_window_host, open_update_window_and_check,
+    refresh_update_window_theme, UpdateWindowContext,
 };
 use crate::win32::dwm_preview;
 use crate::win32::windows::get_cursor_pos;
@@ -61,9 +68,10 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetTimer, TranslateMessage, HTCLIENT,
-    IDC_ARROW, MSG, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONUP, WM_QUIT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetTimer,
+    TranslateMessage, HTCLIENT, IDC_ARROW, MSG, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENDSESSION,
+    WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 
 const WM_ONERING_HOOK_WAKE: u32 = WM_APP + 12;
@@ -160,6 +168,12 @@ fn open_search_safely(initial_char: Option<char>) {
     open_search_overlay(initial_char);
 }
 
+fn open_update_safely() {
+    hide_overlay_immediately();
+    hide_search_overlay();
+    open_update_window_and_check();
+}
+
 fn drain_hook_events() {
     let mut events = Vec::new();
     let mut mode = TriggerMode::Toggle;
@@ -226,17 +240,24 @@ fn handle_tray_message(lparam: LPARAM) {
         let tray_info = APP_RUNTIME.with(|cell| {
             cell.try_borrow().ok().and_then(|g| {
                 g.as_ref().and_then(|rt| {
-                    let stacky_mode = rt.config.lock().slot_source == SlotSourceMode::Stacky;
+                    let (stacky_mode, stacky_available) = {
+                        let cfg = rt.config.lock();
+                        let mode = cfg.slot_source == SlotSourceMode::Stacky;
+                        let avail = crate::stacky::probe_stacky_status(&cfg.stacky)
+                            .error
+                            .is_none();
+                        (mode, avail)
+                    };
                     rt.tray
                         .as_ref()
-                        .map(|t| (t.hwnd(), rt.hook.is_paused(), stacky_mode))
+                        .map(|t| (t.hwnd(), rt.hook.is_paused(), stacky_mode, stacky_available))
                 })
             })
         });
-        let Some((hwnd, paused, stacky_mode)) = tray_info else {
+        let Some((hwnd, paused, stacky_mode, stacky_available)) = tray_info else {
             return;
         };
-        let cmd = show_tray_context_menu(hwnd, paused, stacky_mode);
+        let cmd = show_tray_context_menu(hwnd, paused, stacky_mode, stacky_available);
         match cmd {
             TRAY_CMD_OPEN_SETTINGS => open_settings_safely(),
             TRAY_CMD_TOGGLE_OVERLAY => {
@@ -247,14 +268,22 @@ fn handle_tray_message(lparam: LPARAM) {
             TRAY_CMD_TOGGLE_STACKY => {
                 let save_info = APP_RUNTIME.with(|cell| {
                     cell.try_borrow().ok().and_then(|g| {
-                        g.as_ref().map(|rt| {
+                        g.as_ref().and_then(|rt| {
                             let mut cfg = rt.config.lock();
-                            cfg.slot_source = match cfg.slot_source {
+                            let next_mode = match cfg.slot_source {
                                 SlotSourceMode::Standalone => SlotSourceMode::Stacky,
                                 SlotSourceMode::Stacky => SlotSourceMode::Standalone,
                             };
+                            if next_mode == SlotSourceMode::Stacky
+                                && crate::stacky::probe_stacky_status(&cfg.stacky)
+                                    .error
+                                    .is_some()
+                            {
+                                return None;
+                            }
+                            cfg.slot_source = next_mode;
                             cfg.normalize();
-                            (rt.config_path.clone(), cfg.clone())
+                            Some((rt.config_path.clone(), cfg.clone()))
                         })
                     })
                 });
@@ -285,6 +314,9 @@ fn handle_tray_message(lparam: LPARAM) {
             TRAY_CMD_AUTOSTART => {
                 let target = !is_autostart_enabled();
                 let _ = set_autostart_enabled(target);
+            }
+            TRAY_CMD_CHECK_UPDATE => {
+                open_update_safely();
             }
             TRAY_CMD_QUIT => {
                 begin_graceful_shutdown();
@@ -615,6 +647,21 @@ fn main() {
             config: Arc::clone(&shared_cfg),
         });
 
+        // 仅注册更新弹窗上下文（惰性初始化 D2D/DWrite，零启动开销与零后台轮询）
+        let quit_hwnd_raw = msg_hwnd.0 as isize;
+        init_update_window_host(UpdateWindowContext {
+            config: Arc::clone(&shared_cfg),
+            config_path: config_path.clone(),
+            on_request_quit: Box::new(move || {
+                let _ = PostMessageW(
+                    HWND(quit_hwnd_raw as *mut std::ffi::c_void),
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }),
+        });
+
         // 仅注册设置窗口上下文（零 D2D/DWrite 启动开销）
         let cfg_for_settings_cb = Arc::clone(&shared_cfg);
         let hook_for_settings_cb = Arc::clone(&hook_ctrl);
@@ -626,6 +673,7 @@ fn main() {
                 let tts = cfg_for_settings_cb.lock().filebutler.type_to_search;
                 hook_for_settings_cb.set_type_to_search(tts);
                 sync_overlay_from_config();
+                refresh_update_window_theme();
                 crate::search_overlay::notify_search_engine_config_changed();
             }),
             on_pause_changed: Box::new(|paused| {
@@ -645,6 +693,7 @@ fn main() {
             on_open_search: Arc::new(|| {
                 open_search_safely(None);
             }),
+            on_check_update: Arc::new(open_update_safely),
         });
 
         // 注册原生 Win32 系统托盘
@@ -695,6 +744,7 @@ fn main() {
         });
         dwm_preview::shutdown();
         destroy_search_overlay();
+        destroy_update_window();
         destroy_settings_window();
         destroy_overlay_window();
         drop(hook_ctrl);

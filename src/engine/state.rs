@@ -535,8 +535,12 @@ impl WheelState {
 
     pub fn slot_icon_target(slot: &RingSlot) -> Option<String> {
         if let Some(icon) = slot.icon_path.as_deref() {
-            if !icon.trim().is_empty() {
-                return Some(icon.to_string());
+            let expanded = crate::launcher::expand_env_vars(icon.trim().trim_matches('"'));
+            if !expanded.is_empty()
+                && (std::path::Path::new(&expanded).exists()
+                    || crate::launcher::relocate_versioned_file_path(&expanded).is_some())
+            {
+                return Some(expanded);
             }
         }
         match &slot.action {

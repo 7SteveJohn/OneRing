@@ -4,10 +4,10 @@
 ;   cargo build --offline --release
 ; 编译安装器：
 ;   "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" installer\OneRing.iss
-; 产物：installer\OneRing-Setup-0.1.0.exe
+; 产物：installer\OneRing-Setup-0.2.0.exe
 
 #define MyAppName "OneRing"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.2.0"
 #define MyAppExeName "OneRing.exe"
 
 [Setup]

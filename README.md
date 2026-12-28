@@ -55,11 +55,12 @@ OneRing 基于 Win32 分层窗口 + Direct2D 纯软件光栅化 + DirectWrite �
 - **双层镂空轮盘**：支持应用启动、运行窗口切换、分组子应用与拖拽排序/删除，默认提供 6 个对称槽位（含 2 个二级分组示例）。
 - **三种二级菜单形态**：可在设置页切换悬浮侧翼卡（`SatelliteIsland`）、同心外环（`OrbitalArc`）与钻取扇弧（`DrilldownArc`），并附实时矢量预览。
 - **材质与视觉**：支持液态毛玻璃与纯净纸面双材质，45° 定向光学切边与柔和图标接触投影；支持系统深浅色切换。
-- **智能动态中枢**：中心圆盘静止显示时钟与时段副标，悬停槽位即时切换为名称与子项数；左键可展开「此刻建议」，右键直达设置窗口。
+- **智能动态中枢**：中心圆盘静止显示时钟与时段副标，悬停槽位可切换为名称与子项数；左键展开「此刻建议」（独立模式内置 4 时段衰减学习与运行中应用冷启动兜底，支持自动融合 / 仅 OneRing / 仅 Stacky 切换与右键「不再推荐」），右键直达设置窗口。
 - **只读联动 Stacky**：可选将 Stacky `config.json` 与 `.usage_stats.json` 作为只读数据源，呼出前按文件指纹热刷新，不写回外部配置；独立模式数据完全隔离。
 - **双线并行文件检索**：内置原生 Direct2D 搜索浮层，支持「自动 / 独立极速 / FileButler」三段路由。未接入外部索引库时自动启用内置独立极速引擎（紧凑列式 Arena 内存结构配合本地二进制快照）；探测到可用 FileButler 索引时优先只读零拷贝映射 `catalog_mem.bin`（`FBMEM002` v1），不可用时自动回退动态调用系统 `winsqlite3.dll` 只读直查 `catalog.db`（FTS5 trigram + 拼音/路径检索，页缓存限制 1 MB，后台异步查询支持随时打断）。
 - **配置与数据隔离**：支持标准 `%APPDATA%\OneRing`、安装重定向（`datadir.txt`）与便携模式（`portable.flag`），独立索引库存储目录亦可在设置页自由指定。
-- **低开销与可靠性**：纯软件 Direct2D 光栅化（`D2D1_RENDER_TARGET_TYPE_SOFTWARE`），不拉起 GPU 驱动栈；低级钩子热路径零锁，支持全屏豁免、黑白名单、空白点击关闭与全局暂停监听。
+- **检查更新与自动升级**：托盘菜单与设置页内置一键检查更新，零常驻轮询；支持可选自定义下载镜像前缀与 SHA-256 完整性校验，安装版校验通过后自动拉起升级向导，便携版引导下载新版压缩包。
+- **低开销与可靠性**：纯软件 Direct2D 光栅化（`D2D1_RENDER_TARGET_TYPE_SOFTWARE`），不拉起 GPU 驱动栈；低级钩子热路径零锁，支持全屏豁免、黑白名单、空白点击关闭与全局暂停监听。启动外部应用优先经系统桌面壳委派执行，保持进程树与权限上下文独立。
 
 ## 下载与版本选择
 
@@ -67,8 +68,8 @@ OneRing 基于 Win32 分层窗口 + Direct2D 纯软件光栅化 + DirectWrite �
 
 | 文件 | 适用场景 | 特点说明 |
 | --- | --- | --- |
-| `OneRing-Setup-0.1.0.exe` | 常规安装（推荐） | 免管理员权限安装向导，安装时可自主选择安装目录、数据与索引目录及初始检索范围，自动创建开始菜单快捷方式 |
-| `OneRing-Portable-0.1.0.zip` | 绿色便携 / U 盘随身 | 内置 `OneRing.exe`、`portable.flag` 与 `LICENSE`；解压到任意文件夹后运行即自动启用便携模式，配置与索引库自包含在解压目录内，不写入 `%APPDATA%` |
+| `OneRing-Setup-0.2.0.exe` | 常规安装（推荐） | 免管理员权限安装向导，安装时可自主选择安装目录、数据与索引目录及初始检索范围，自动创建开始菜单快捷方式 |
+| `OneRing-Portable-0.2.0.zip` | 绿色便携 / U 盘随身 | 内置 `OneRing.exe`、`portable.flag` 与 `LICENSE`；解压到任意文件夹后运行即自动启用便携模式，配置与索引库自包含在解压目录内，不写入 `%APPDATA%` |
 
 快速上手步骤：
 
@@ -104,7 +105,7 @@ cargo build --offline --release
 "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\OneRing.iss
 ```
 
-产物位于 `target\release\OneRing.exe` 与 `installer\OneRing-Setup-0.1.0.exe`。安装向导支持免管理员权限安装，并在安装时提供以下自主选择：
+产物位于 `target\release\OneRing.exe` 与 `installer\OneRing-Setup-0.2.0.exe`。安装向导支持免管理员权限安装，并在安装时提供以下自主选择：
 
 1. 安装目录（任意盘符）；
 2. 数据与索引库存储位置（默认 `%APPDATA%\OneRing`，可改至任意其他盘，升级自动保留原路径）；
@@ -112,7 +113,7 @@ cargo build --offline --release
 
 静默安装亦支持 `/DATADIR=<目录>` 与 `/LAUNCHAFTER=1` 参数。
 
-制作绿色便携包 `installer\OneRing-Portable-0.1.0.zip` 时，将 `target\release\OneRing.exe`、空文件 `portable.flag` 与 `LICENSE` 直接放入压缩包根目录即可（不要多套一层父文件夹）。
+制作绿色便携包 `installer\OneRing-Portable-0.2.0.zip` 时，将 `target\release\OneRing.exe`、空文件 `portable.flag` 与 `LICENSE` 直接放入压缩包根目录即可（不要多套一层父文件夹）。
 
 ## 配置与数据位置
 
@@ -121,6 +122,7 @@ cargo build --offline --release
   2. **安装重定向**：若 `%APPDATA%\OneRing\datadir.txt` 存在且非空（支持 UTF-8 BOM、双引号与 `%VAR%` 环境变量展开，读取首个非空行），则重定向到该目录；
   3. **默认回退**：`%APPDATA%\OneRing`。
 - OneRing 独立配置文件：`<数据目录>\config.json`（原子写入，版本化平滑升级）。
+- OneRing 本地推荐统计：`<数据目录>\usage_stats.json`（事件驱动原子落盘，记录应用使用频次与手动屏蔽项；在设置页可一键清空，不影响槽位配置与外部 Stacky 数据）。
 - OneRing 独立极速检索快照：默认 `<数据目录>\quick_index.bin`（固定头签名校验 + 原子落盘，损坏或根目录变更时自动重扫；使用 FileButler 引擎时不加载至内存）。可在设置页「数据源与扩展 -> 文件检索 · 双线并行」自定义「索引库存储目录」，切换时会自动取消旧扫描并按新路径加载或重建，点击「默认」可一键恢复。
 - Stacky 只读联动路径（仅在启用 Stacky 模式时读取）：`%APPDATA%\Stacky\config.json` 与同级 `.usage_stats.json`（可在设置页自定义路径）。
 - FileButler 只读联动路径：数据目录自动读取 `%APPDATA%\FileButler\datadir.txt`（缺省回退 `%APPDATA%\FileButler`）下的 `catalog_mem.bin` 与 `catalog.db`；主程序 `FileButler.exe` 自动依次探测自定义路径、标准安装目录、数据目录邻近位置、卸载注册表（`HKCU`/`HKLM`/`WOW6432Node`）、`FileButlerUsnSvc` 服务 `ImagePath` 以及用户/系统开始菜单快捷方式（含一层子目录），覆盖任意自定义盘符安装。两者均可在设置页手动指定。

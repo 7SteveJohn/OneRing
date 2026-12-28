@@ -2286,9 +2286,13 @@ impl WheelRenderer {
             // 2. 「此刻建议」展开时：显示「此刻建议」+ 推荐数量；
             // 3. 静止态：显示极简纤细时钟 HH:MM + 极轻副标（此刻建议 / 时段名）。
             let rec_open = state.expanded_parent_id.as_deref() == Some(HUB_RECOMMEND_PARENT_ID);
-            let hovered_slot = state
-                .hovered_inner_idx
-                .and_then(|idx| state.slots.get(idx));
+            let hovered_slot = if state.show_hover_name {
+                state
+                    .hovered_inner_idx
+                    .and_then(|idx| state.slots.get(idx))
+            } else {
+                None
+            };
             let text_pad = 5.0;
             let main_color = scale_alpha(pal.hub_ring_outer, 0.96 * global_alpha);
             let sub_color = scale_alpha(
@@ -4551,13 +4555,13 @@ impl Drop for WheelRenderer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::{AppConfig, RingSlot, SlotAction};
     use crate::win32::backdrop::{apply_glass_vibrancy_bgra, blur_box_separable_bgra};
     use crate::win32::windows::WindowInfo;
 
-    fn write_rgba_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
+    pub(crate) fn write_rgba_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
         fn crc32(data: &[u8]) -> u32 {
             let mut c: u32 = 0xFFFF_FFFF;
             for &b in data {
@@ -4978,12 +4982,13 @@ mod tests {
         rgba
     }
 
-    /// 严格只读加载本机配置供离屏预览测试使用；绝不写入、迁移回写或备份覆盖真实 `config.json`。
-    fn load_user_config_readonly_for_preview(path: &std::path::Path) -> Option<AppConfig> {
-        let raw = std::fs::read_to_string(path).ok()?;
-        let mut cfg: AppConfig = serde_json::from_str(&raw).ok()?;
-        cfg.normalize();
-        Some(cfg)
+    /// 构造与本机用户配置完全解耦的确定性离屏预览测试配置（绝不读取 `%APPDATA%\OneRing\config.json`）。
+    fn build_preview_test_config() -> AppConfig {
+        let mut c = AppConfig::default();
+        c.slot_source = crate::config::SlotSourceMode::Standalone;
+        c.slots = build_realistic_user_slots();
+        c.normalize();
+        c
     }
 
     #[test]
@@ -5179,19 +5184,12 @@ mod tests {
 
     #[test]
     fn render_offscreen_v4_all_24_icons_audit_and_wheel_previews() {
-        use crate::config::default_config_path;
         use crate::win32::icons::extract_icon_with_report;
 
         let out_guard = tempfile::tempdir().expect("create v4 preview tempdir");
         let out_dir = out_guard.path();
 
-        // 优先只读加载用户真实 %APPDATA%\OneRing\config.json，否则回退模拟配置
-        let real_cfg_path = default_config_path();
-        let cfg = load_user_config_readonly_for_preview(&real_cfg_path).unwrap_or_else(|| {
-            let mut c = AppConfig::default();
-            c.slots = build_realistic_user_slots();
-            c
-        });
+        let cfg = build_preview_test_config();
 
         // 1. 收集全部主槽位 + 子槽位（用户真实配置共 24 项：8 主 + 16 子）
         struct AuditEntry {
@@ -5589,18 +5587,12 @@ mod tests {
 
     #[test]
     fn render_offscreen_v5_original_aesthetics_previews() {
-        use crate::config::default_config_path;
         use crate::win32::backdrop::{apply_glass_vibrancy_bgra, blur_box_separable_bgra};
 
         let out_guard = tempfile::tempdir().expect("create v5 preview tempdir");
         let out_dir = out_guard.path();
 
-        let real_cfg_path = default_config_path();
-        let cfg = load_user_config_readonly_for_preview(&real_cfg_path).unwrap_or_else(|| {
-            let mut c = AppConfig::default();
-            c.slots = build_realistic_user_slots();
-            c
-        });
+        let cfg = build_preview_test_config();
         assert!(cfg.slots.len() >= 7);
 
         let logical_size = 760.0f32;
@@ -5911,7 +5903,6 @@ mod tests {
 
     #[test]
     fn render_offscreen_v6_crystal_glass_and_anchor_previews() {
-        use crate::config::default_config_path;
         use crate::win32::backdrop::{
             apply_glass_vibrancy_bgra, apply_ring_edge_refraction_bgra, blur_box_separable_bgra,
         };
@@ -5919,12 +5910,7 @@ mod tests {
         let out_guard = tempfile::tempdir().expect("create v6 preview tempdir");
         let out_dir = out_guard.path();
 
-        let real_cfg_path = default_config_path();
-        let cfg = load_user_config_readonly_for_preview(&real_cfg_path).unwrap_or_else(|| {
-            let mut c = AppConfig::default();
-            c.slots = build_realistic_user_slots();
-            c
-        });
+        let cfg = build_preview_test_config();
         assert!(cfg.slots.len() >= 7);
 
         let logical_size = 760.0f32;

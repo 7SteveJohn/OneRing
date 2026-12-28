@@ -1,4 +1,7 @@
-use crate::launcher::{expand_env_vars, normalize_path_key, resolve_shortcut_cached};
+use crate::launcher::{
+    expand_env_vars, normalize_path_key, relocate_missing_shortcut_path,
+    relocate_versioned_file_path, resolve_shortcut_cached,
+};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -339,7 +342,14 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 fn cache_key_for_path(path: &str) -> String {
-    let norm = normalize_path_key(path);
+    let effective = if Path::new(path).exists() {
+        path.to_string()
+    } else {
+        relocate_versioned_file_path(path)
+            .or_else(|| relocate_missing_shortcut_path(path))
+            .unwrap_or_else(|| path.to_string())
+    };
+    let norm = normalize_path_key(&effective);
     let p = Path::new(&norm);
     let (mtime, size) = p
         .metadata()
@@ -435,20 +445,46 @@ fn extract_icon_bitmap(path: &str) -> Option<IconBitmap> {
 ///      构造 `shell:AppsFolder\<AUMID>` 调 `IShellItemImageFactory::GetImage(256, SIIGBF_ICONONLY)` 取 256×256 真原版高清图标！
 /// - 对非 `.lnk`（`.ico` / `.exe` / 文件夹 / 普通文件 / 不存在路径）：优先无箭头高清提取，逐级安全兜底。
 fn extract_icon_raw(path: &str) -> Option<(String, IconBitmap)> {
-    let p = Path::new(path);
+    let trimmed = path.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ms-settings:") {
+        if let Some(bmp) = extract_via_shell_item_factory(
+            r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+            true,
+        ) {
+            return Some(("uri.ms-settings:AppsFolder".to_string(), bmp));
+        }
+        if let Some((src, bmp)) =
+            extract_icon_from_resource(r"C:\Windows\System32\imageres.dll", 109)
+        {
+            return Some((format!("uri.ms-settings:{src}"), bmp));
+        }
+    }
+    if lower.starts_with(r"shell:appsfolder\") {
+        if let Some(bmp) = extract_via_shell_item_factory(trimmed, true) {
+            return Some(("uri.appsfolder".to_string(), bmp));
+        }
+    }
+
+    let p = Path::new(trimmed);
     let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
 
-    if ext.eq_ignore_ascii_case("lnk") && p.exists() {
-        return extract_lnk_icon_raw(path);
+    if ext.eq_ignore_ascii_case("lnk") {
+        if p.exists() {
+            return extract_lnk_icon_raw(trimmed);
+        }
+        if let Some(relocated_lnk) = relocate_missing_shortcut_path(trimmed) {
+            return extract_lnk_icon_raw(&relocated_lnk);
+        }
     }
 
     if ext.eq_ignore_ascii_case("url") && p.exists() {
-        if let Some(res) = extract_url_icon_raw(path) {
+        if let Some(res) = extract_url_icon_raw(trimmed) {
             return Some(res);
         }
     }
 
-    extract_non_lnk_icon_raw(path, 0)
+    extract_non_lnk_icon_raw(trimmed, 0)
 }
 
 #[cfg(windows)]
@@ -545,12 +581,21 @@ fn extract_url_icon_raw(url_path: &str) -> Option<(String, IconBitmap)> {
 }
 
 fn extract_lnk_icon_raw(lnk_path: &str) -> Option<(String, IconBitmap)> {
+    extract_lnk_icon_raw_inner(lnk_path, true)
+}
+
+fn extract_lnk_icon_raw_inner(lnk_path: &str, allow_relocate_shortcut: bool) -> Option<(String, IconBitmap)> {
     if let Some(resolved) = resolve_shortcut_cached(lnk_path) {
         // 1. 优先尊重快捷方式自定义的 icon_location（如 Antigravity -> Antigravity.exe,0；豆包/MuMu -> 独立 .ico）
         if let Some(ref loc) = resolved.icon_location {
             let clean_loc = expand_env_vars(loc.trim().trim_matches('"'));
-            if !clean_loc.is_empty() && Path::new(&clean_loc).exists() {
-                if let Some((src, bmp)) = extract_icon_from_resource(&clean_loc, resolved.icon_index)
+            let effective_loc = if !clean_loc.is_empty() && Path::new(&clean_loc).exists() {
+                Some(clean_loc)
+            } else {
+                relocate_versioned_file_path(&clean_loc)
+            };
+            if let Some(loc_path) = effective_loc {
+                if let Some((src, bmp)) = extract_icon_from_resource(&loc_path, resolved.icon_index)
                 {
                     return Some((format!("lnk.iconLoc:{src}"), bmp));
                 }
@@ -559,8 +604,13 @@ fn extract_lnk_icon_raw(lnk_path: &str) -> Option<(String, IconBitmap)> {
 
         // 2. 其次提取快捷方式真实目标 target_path（100% 跳过快捷方式左下角小箭头）
         let target = resolved.target_path.trim();
-        if !target.is_empty() && Path::new(target).exists() {
-            if let Some((src, bmp)) = extract_non_lnk_icon_raw(target, 0) {
+        let effective_target = if !target.is_empty() && Path::new(target).exists() {
+            Some(target.to_string())
+        } else {
+            relocate_versioned_file_path(target)
+        };
+        if let Some(target_path) = effective_target {
+            if let Some((src, bmp)) = extract_non_lnk_icon_raw(&target_path, 0) {
                 return Some((format!("lnk.target:{src}"), bmp));
             }
         }
@@ -575,6 +625,15 @@ fn extract_lnk_icon_raw(lnk_path: &str) -> Option<(String, IconBitmap)> {
         }
     }
 
+    // 3.5 若原快捷方式内部指向已彻底失效，从同目录或系统开始菜单找回同名最新有效快捷方式（防死循环仅一次）
+    if allow_relocate_shortcut {
+        if let Some(relocated_lnk) = relocate_missing_shortcut_path(lnk_path) {
+            if let Some((src, bmp)) = extract_lnk_icon_raw_inner(&relocated_lnk, false) {
+                return Some((format!("lnk.relocated:{src}"), bmp));
+            }
+        }
+    }
+
     // 4. 直接对 .lnk 尝试 IShellItemImageFactory（优先 ICONONLY，回退默认）
     if let Some(bmp) = extract_via_shell_item_factory(lnk_path, true) {
         return Some(("lnk.shellItem".to_string(), bmp));
@@ -585,24 +644,33 @@ fn extract_lnk_icon_raw(lnk_path: &str) -> Option<(String, IconBitmap)> {
 }
 
 fn extract_non_lnk_icon_raw(path: &str, icon_index: i32) -> Option<(String, IconBitmap)> {
-    let p = Path::new(path);
+    let relocated;
+    let effective_path = if Path::new(path).exists() {
+        path
+    } else if let Some(new_path) = relocate_versioned_file_path(path) {
+        relocated = new_path;
+        relocated.as_str()
+    } else {
+        path
+    };
+    let p = Path::new(effective_path);
     let exists = p.exists();
     let is_dir = exists && p.is_dir();
 
     if exists && !is_dir {
-        if let Some((src, bmp)) = extract_icon_from_resource(path, icon_index) {
+        if let Some((src, bmp)) = extract_icon_from_resource(effective_path, icon_index) {
             return Some((src, bmp));
         }
-        if let Some(bmp) = extract_via_shell_item_factory(path, false) {
+        if let Some(bmp) = extract_via_shell_item_factory(effective_path, false) {
             return Some(("shellItem".to_string(), bmp));
         }
     } else if exists && is_dir {
-        if let Some(bmp) = extract_via_shell_item_factory(path, false) {
+        if let Some(bmp) = extract_via_shell_item_factory(effective_path, false) {
             return Some(("dir.shellItem".to_string(), bmp));
         }
     }
 
-    acquire_via_system_imagelist(path)
+    acquire_via_system_imagelist(effective_path)
 }
 
 /// 从资源文件（`.ico` / `.exe` / `.dll`）提取最高清晰度原生帧（最高 256×256）。
@@ -1472,5 +1540,40 @@ mod tests {
         let invalid_bytes: &[u8] = &[0xFF, 0xFE, 0x80];
         let decoded_invalid = decode_text_bytes_utf8_or_gbk(invalid_bytes);
         assert!(!decoded_invalid.is_empty());
+    }
+
+    #[test]
+    fn versioned_exe_relocation_recovers_icon_and_ms_settings_has_visible_icon() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let root = dir.path().join("DemoMusic");
+        let upgraded = root.join("DemoMusic2.0.1");
+        std::fs::create_dir_all(&upgraded).expect("create upgraded dir");
+        let new_exe = upgraded.join("DemoMusic.exe");
+        std::fs::copy(r"C:\Windows\System32\notepad.exe", &new_exe).expect("copy sample exe");
+
+        let stale_exe = root.join("DemoMusic1.0.0").join("DemoMusic.exe");
+        let rep = extract_icon_with_report(&stale_exe.to_string_lossy())
+            .expect("stale versioned exe must relocate and extract icon");
+        assert!(
+            rep.source.starts_with("privateExtract") || rep.source == "extractIconEx",
+            "expected relocated exe resource icon, got {}",
+            rep.source
+        );
+        assert!(has_visible_pixels(&rep.bitmap));
+
+        let settings_rep = extract_icon_with_report("ms-settings:")
+            .expect("ms-settings: should resolve a real settings icon");
+        assert!(settings_rep.source.starts_with("uri.ms-settings:"));
+        assert!(has_visible_pixels(&settings_rep.bitmap));
+
+        // 模拟失效的「QQ音乐 2.lnk」（磁盘不存在）通过开始菜单定位恢复高清图标
+        let missing_qq_lnk = r"C:\NonExistentOneRingDesktop\QQ音乐 2.lnk";
+        if let Some(relocated) = relocate_missing_shortcut_path(missing_qq_lnk) {
+            let qq_rep = extract_icon_with_report(missing_qq_lnk)
+                .expect("relocated QQ shortcut must yield a real icon");
+            assert!(qq_rep.source.starts_with("lnk."));
+            assert!(has_visible_pixels(&qq_rep.bitmap));
+            assert!(std::path::Path::new(&relocated).exists());
+        }
     }
 }

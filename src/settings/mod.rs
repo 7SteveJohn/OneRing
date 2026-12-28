@@ -3,7 +3,8 @@ use crate::config::{
     has_filebutler_search_slot, is_datadir_redirected, is_portable_mode, normalize_root_path,
     remove_slot_with_snapshot, rename_slot_recursive, save_config_atomic, ungroup_child_slot,
     vk_to_display, AppConfig, AppearanceConfig,
-    HotkeyBinding, RingSlot, SearchEngineMode, SlotAction, SlotSourceMode, SubmenuStyle, ThemeMode,
+    HotkeyBinding, RecommendationSourceMode, RingSlot, SearchEngineMode, SlotAction,
+    SlotSourceMode, SubmenuStyle, ThemeMode,
     TriggerConfig, TriggerKind, TriggerMode,
 };
 use crate::engine::window::{resolve_is_dark, trim_process_working_set};
@@ -40,7 +41,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+    ID2D1SolidColorBrush,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND,
     D2D1_DASH_STYLE_CUSTOM, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
@@ -137,6 +139,9 @@ enum WidgetAction {
     ToggleExemptFullscreen,
     ToggleAutostart,
     ToggleClickOutsideToClose,
+    ToggleRecommendationEnabled,
+    SetRecommendationSource(RecommendationSourceMode),
+    ClearRecommendationHistory,
     TogglePauseHook,
     OpenConfigDir,
     BackupConfig,
@@ -195,6 +200,7 @@ enum WidgetAction {
     ToggleFileButlerTypeToSearch,
     AddFileButlerSearchSlot,
     TestOpenFileButlerSearch,
+    CheckForUpdate,
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +215,7 @@ enum PendingSettingsModal {
     OpenConfigDir { owner: HWND, dir: PathBuf },
     BackupConfig { owner: HWND },
     ResetDefaults { owner: HWND },
+    ClearRecommendationHistory { owner: HWND },
     PickStackyConfig { owner: HWND },
     OpenFolderPath { owner: HWND, path: PathBuf },
     PickQuickSearchExtraRoot { owner: HWND },
@@ -217,6 +224,7 @@ enum PendingSettingsModal {
     PickFileButlerDataDir { owner: HWND },
     PickFileButlerExe { owner: HWND },
     TestOpenFileButlerSearch,
+    CheckForUpdate,
 }
 
 #[derive(Debug, Clone)]
@@ -237,6 +245,7 @@ struct Palette {
     divider: D2D1_COLOR_F,
     text: D2D1_COLOR_F,
     muted: D2D1_COLOR_F,
+    disabled_text: D2D1_COLOR_F,
     accent_ui: D2D1_COLOR_F,
     accent_soft: D2D1_COLOR_F,
     pill_thumb: D2D1_COLOR_F,
@@ -263,6 +272,7 @@ impl Palette {
                 divider: rgba(1.0, 1.0, 1.0, 0.060),
                 text: rgba(0.945, 0.945, 0.953, 1.0),        // #F1F1F3
                 muted: rgba(0.557, 0.557, 0.576, 1.0),       // #8E8E93
+                disabled_text: rgba(0.557, 0.557, 0.576, 0.42),
                 accent_ui: rgba(0.039, 0.518, 1.0, 1.0),     // #0A84FF
                 accent_soft: rgba(1.0, 1.0, 1.0, 0.08),
                 pill_thumb: rgba(0.200, 0.200, 0.216, 1.0),  // #333337
@@ -283,6 +293,7 @@ impl Palette {
                 divider: rgba(0.114, 0.114, 0.106, 0.065),
                 text: rgba(0.114, 0.114, 0.106, 1.0),        // #1D1D1B 印刷级墨黑
                 muted: rgba(0.408, 0.404, 0.384, 1.0),       // #686762
+                disabled_text: rgba(0.408, 0.404, 0.384, 0.45),
                 accent_ui: rgba(0.0, 0.443, 0.890, 1.0),     // #0071E3 克制系统蓝
                 accent_soft: rgba(0.114, 0.114, 0.106, 0.065),
                 pill_thumb: rgba(0.976, 0.973, 0.961, 1.0),
@@ -306,6 +317,7 @@ pub struct SettingsContext {
     pub on_config_changed: Box<dyn Fn() + 'static>,
     pub on_pause_changed: Box<dyn Fn(bool) + 'static>,
     pub on_open_search: Arc<dyn Fn() + 'static>,
+    pub on_check_update: Arc<dyn Fn() + 'static>,
 }
 
 struct SettingsResources {
@@ -777,6 +789,18 @@ impl SettingsHost {
         }
     }
 
+    fn is_stacky_ready(&self) -> bool {
+        self.stacky_status
+            .as_ref()
+            .is_some_and(|s| s.error.is_none())
+    }
+
+    fn is_filebutler_ready(&self) -> bool {
+        self.filebutler_status
+            .as_ref()
+            .is_some_and(|s| s.error.is_none() && s.db_exists)
+    }
+
     fn paint(&mut self) {
         let Some((rt, brush)) = self.ensure_rt() else {
             return;
@@ -789,162 +813,11 @@ impl SettingsHost {
         let log_w = (rc.right - rc.left).max(1) as f32 / sc;
         let log_h = (rc.bottom - rc.top).max(1) as f32 / sc;
 
-        let cfg = self.ctx.config.lock().clone();
-        let is_dark = resolve_is_dark(&cfg.appearance.theme);
-        let pal = Palette::for_dark(is_dark);
-        self.hits.clear();
-
         unsafe {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(self.hwnd, &mut ps);
-            rt.BeginDraw();
-            rt.SetTransform(&Matrix3x2 {
-                M11: sc,
-                M12: 0.0,
-                M21: 0.0,
-                M22: sc,
-                M31: 0.0,
-                M32: 0.0,
-            });
-            rt.Clear(Some(&pal.bg));
-
-            // 侧栏
-            brush.SetColor(&pal.sidebar);
-            rt.FillRectangle(
-                &D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: SIDEBAR_W,
-                    bottom: log_h,
-                },
-                &brush,
-            );
-            brush.SetColor(&pal.border);
-            rt.DrawLine(
-                windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: SIDEBAR_W, y: 0.0 },
-                windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: SIDEBAR_W, y: log_h },
-                &brush,
-                1.0,
-                None,
-            );
-
-            // 侧栏顶部：OneRing 极简双环矢量徽标 + 名称
-            let logo_cx = 29.0;
-            let logo_cy = 31.0;
-            brush.SetColor(&pal.text);
-            rt.DrawEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: logo_cx, y: logo_cy },
-                    radiusX: 8.5,
-                    radiusY: 8.5,
-                },
-                &brush,
-                1.7,
-                None,
-            );
-            brush.SetColor(&pal.muted);
-            rt.DrawEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: logo_cx, y: logo_cy },
-                    radiusX: 3.8,
-                    radiusY: 3.8,
-                },
-                &brush,
-                1.3,
-                None,
-            );
-            brush.SetColor(&pal.text);
-            rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F { x: logo_cx, y: logo_cy },
-                    radiusX: 1.4,
-                    radiusY: 1.4,
-                },
-                &brush,
-            );
-            self.draw_text(&rt, &brush, "OneRing", &self.fmt_title(), D2D_RECT_F { left: 45.0, top: 18.0, right: SIDEBAR_W - 12.0, bottom: 44.0 }, pal.text);
-
-            let navs = [
-                (SettingsTab::Appearance, "外观与形态"),
-                (SettingsTab::Trigger, "常规与触发"),
-                (SettingsTab::Exempt, "黑白名单"),
-                (SettingsTab::Slots, "槽位与分组"),
-                (SettingsTab::Modules, "数据源与扩展"),
-            ];
-            for (i, (tab, title)) in navs.iter().enumerate() {
-                let y = 66.0 + i as f32 * 38.0;
-                let r = D2D_RECT_F {
-                    left: 12.0,
-                    top: y,
-                    right: SIDEBAR_W - 12.0,
-                    bottom: y + 32.0,
-                };
-                let active = self.tab == *tab;
-                let hovered = pt_in_rect(self.hover_pos, r);
-                if active {
-                    let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 7.0, radiusY: 7.0 };
-                    brush.SetColor(&pal.card);
-                    rt.FillRoundedRectangle(&rr, &brush);
-                    brush.SetColor(&pal.border);
-                    rt.DrawRoundedRectangle(&rr, &brush, 1.0, None);
-                } else if hovered {
-                    brush.SetColor(&pal.card_hover);
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT { rect: r, radiusX: 7.0, radiusY: 7.0 },
-                        &brush,
-                    );
-                }
-                let nav_fmt = if active { self.fmt_section() } else { self.fmt_body() };
-                self.draw_text(
-                    &rt,
-                    &brush,
-                    title,
-                    &nav_fmt,
-                    D2D_RECT_F { left: r.left + 12.0, top: r.top, right: r.right - 8.0, bottom: r.bottom },
-                    if active { pal.text } else { pal.muted },
-                );
-                self.hits.push(HitZone { rect: r, action: WidgetAction::SwitchTab(*tab) });
-            }
-
-            // 侧栏底部仅保留极轻版本号
-            self.draw_text(
-                &rt,
-                &brush,
-                concat!("OneRing ", env!("CARGO_PKG_VERSION")),
-                &self.fmt_small(),
-                D2D_RECT_F { left: 20.0, top: log_h - 32.0, right: SIDEBAR_W - 12.0, bottom: log_h - 12.0 },
-                pal.muted,
-            );
-
-            // 内容区（右侧留 12px 给细滚动条指示器）
-            let cx = SIDEBAR_W + 26.0;
-            let cw = (log_w - SIDEBAR_W - 56.0).max(200.0);
-            match self.tab {
-                SettingsTab::Trigger => self.draw_tab_trigger(&rt, &brush, &pal, &cfg, cx, cw, log_h),
-                SettingsTab::Exempt => self.draw_tab_exempt(&rt, &brush, &pal, &cfg, cx, cw, log_h),
-                SettingsTab::Appearance => self.draw_tab_appearance(&rt, &brush, &pal, &cfg, cx, cw, log_h),
-                SettingsTab::Slots => self.draw_tab_slots(&rt, &brush, &pal, &cfg, cx, cw, log_h),
-                SettingsTab::Modules => self.draw_tab_modules(&rt, &brush, &pal, &cfg, cx, cw, log_h),
-            }
-
-            // 底部提示栏（仅覆盖内容区底部，不侵入侧边栏）
-            if !self.status_hint.is_empty() {
-                self.draw_text(
-                    &rt,
-                    &brush,
-                    &self.status_hint,
-                    &self.fmt_small(),
-                    D2D_RECT_F {
-                        left: cx,
-                        top: log_h - 28.0,
-                        right: log_w - 18.0,
-                        bottom: log_h - 8.0,
-                    },
-                    pal.muted,
-                );
-            }
-
-            let res = rt.EndDraw(None, None);
+            let rt_base: &ID2D1RenderTarget = &rt;
+            let res = self.paint_to_rt(rt_base, &brush, log_w, log_h, sc);
             let _ = EndPaint(self.hwnd, &ps);
             if res.is_err() {
                 self.rt = None;
@@ -953,10 +826,184 @@ impl SettingsHost {
         }
     }
 
+    unsafe fn paint_to_rt(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        log_w: f32,
+        log_h: f32,
+        sc: f32,
+    ) -> windows::core::Result<()> {
+        let cfg = self.ctx.config.lock().clone();
+        let is_dark = resolve_is_dark(&cfg.appearance.theme);
+        let pal = Palette::for_dark(is_dark);
+        self.hits.clear();
+
+        rt.BeginDraw();
+        rt.SetTransform(&Matrix3x2 {
+            M11: sc,
+            M12: 0.0,
+            M21: 0.0,
+            M22: sc,
+            M31: 0.0,
+            M32: 0.0,
+        });
+        rt.Clear(Some(&pal.bg));
+
+        // 侧栏
+        brush.SetColor(&pal.sidebar);
+        rt.FillRectangle(
+            &D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: SIDEBAR_W,
+                bottom: log_h,
+            },
+            brush,
+        );
+        brush.SetColor(&pal.border);
+        rt.DrawLine(
+            windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: SIDEBAR_W, y: 0.0 },
+            windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: SIDEBAR_W, y: log_h },
+            brush,
+            1.0,
+            None,
+        );
+
+        // 侧栏顶部：OneRing 极简双环矢量徽标 + 名称
+        let logo_cx = 29.0;
+        let logo_cy = 31.0;
+        brush.SetColor(&pal.text);
+        rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: logo_cx, y: logo_cy },
+                radiusX: 8.5,
+                radiusY: 8.5,
+            },
+            brush,
+            1.7,
+            None,
+        );
+        brush.SetColor(&pal.muted);
+        rt.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: logo_cx, y: logo_cy },
+                radiusX: 3.8,
+                radiusY: 3.8,
+            },
+            brush,
+            1.3,
+            None,
+        );
+        brush.SetColor(&pal.text);
+        rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: logo_cx, y: logo_cy },
+                radiusX: 1.4,
+                radiusY: 1.4,
+            },
+            brush,
+        );
+        self.draw_text(rt, brush, "OneRing", &self.fmt_title(), D2D_RECT_F { left: 45.0, top: 18.0, right: SIDEBAR_W - 12.0, bottom: 44.0 }, pal.text);
+
+        let navs = [
+            (SettingsTab::Appearance, "外观与形态"),
+            (SettingsTab::Trigger, "常规与触发"),
+            (SettingsTab::Exempt, "黑白名单"),
+            (SettingsTab::Slots, "槽位与分组"),
+            (SettingsTab::Modules, "数据源与扩展"),
+        ];
+        for (i, (tab, title)) in navs.iter().enumerate() {
+            let y = 66.0 + i as f32 * 38.0;
+            let r = D2D_RECT_F {
+                left: 12.0,
+                top: y,
+                right: SIDEBAR_W - 12.0,
+                bottom: y + 32.0,
+            };
+            let active = self.tab == *tab;
+            let hovered = pt_in_rect(self.hover_pos, r);
+            if active {
+                let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 7.0, radiusY: 7.0 };
+                brush.SetColor(&pal.card);
+                rt.FillRoundedRectangle(&rr, brush);
+                brush.SetColor(&pal.border);
+                rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
+            } else if hovered {
+                brush.SetColor(&pal.card_hover);
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: r, radiusX: 7.0, radiusY: 7.0 },
+                    brush,
+                );
+            }
+            let nav_fmt = if active { self.fmt_section() } else { self.fmt_body() };
+            self.draw_text(
+                rt,
+                brush,
+                title,
+                &nav_fmt,
+                D2D_RECT_F { left: r.left + 12.0, top: r.top, right: r.right - 8.0, bottom: r.bottom },
+                if active { pal.text } else { pal.muted },
+            );
+            self.hits.push(HitZone { rect: r, action: WidgetAction::SwitchTab(*tab) });
+        }
+
+        // 侧栏底部保留检查更新按钮与版本号
+        let r_update = D2D_RECT_F {
+            left: 14.0,
+            top: log_h - 62.0,
+            right: SIDEBAR_W - 14.0,
+            bottom: log_h - 36.0,
+        };
+        self.draw_button(rt, brush, &pal, r_update, "检查更新", false, false);
+        self.hits.push(HitZone {
+            rect: r_update,
+            action: WidgetAction::CheckForUpdate,
+        });
+        self.draw_text(
+            rt,
+            brush,
+            concat!("OneRing ", env!("CARGO_PKG_VERSION")),
+            &self.fmt_small(),
+            D2D_RECT_F { left: 18.0, top: log_h - 30.0, right: SIDEBAR_W - 14.0, bottom: log_h - 10.0 },
+            pal.muted,
+        );
+
+        // 内容区（右侧留 12px 给细滚动条指示器）
+        let cx = SIDEBAR_W + 26.0;
+        let cw = (log_w - SIDEBAR_W - 56.0).max(200.0);
+        match self.tab {
+            SettingsTab::Trigger => self.draw_tab_trigger(rt, brush, &pal, &cfg, cx, cw, log_h),
+            SettingsTab::Exempt => self.draw_tab_exempt(rt, brush, &pal, &cfg, cx, cw, log_h),
+            SettingsTab::Appearance => self.draw_tab_appearance(rt, brush, &pal, &cfg, cx, cw, log_h),
+            SettingsTab::Slots => self.draw_tab_slots(rt, brush, &pal, &cfg, cx, cw, log_h),
+            SettingsTab::Modules => self.draw_tab_modules(rt, brush, &pal, &cfg, cx, cw, log_h),
+        }
+
+        // 底部提示栏（仅覆盖内容区底部，不侵入侧边栏）
+        if !self.status_hint.is_empty() {
+            self.draw_text(
+                rt,
+                brush,
+                &self.status_hint,
+                &self.fmt_small(),
+                D2D_RECT_F {
+                    left: cx,
+                    top: log_h - 28.0,
+                    right: log_w - 18.0,
+                    bottom: log_h - 8.0,
+                },
+                pal.muted,
+            );
+        }
+
+        rt.EndDraw(None, None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_tab_trigger(
         &mut self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         cfg: &AppConfig,
@@ -968,7 +1015,7 @@ impl SettingsHost {
 
         let view_top = 52.0;
         let view_bottom = (log_h - 34.0).max(view_top + 120.0);
-        let content_h = 610.0;
+        let content_h = 708.0;
         let max_scroll = (content_h - (view_bottom - view_top)).max(0.0);
         self.trigger_scroll_y = self.trigger_scroll_y.clamp(0.0, max_scroll);
         let sy = -self.trigger_scroll_y;
@@ -1060,27 +1107,59 @@ impl SettingsHost {
 
         y += g1_h + 18.0;
 
-        // 组 2：行为与系统（4 项合入同一分组大卡）
+        // 组 2：行为与系统（5 项开关 + 1 行推荐数据源，合入同一分组大卡）
         self.draw_section_title(rt, brush, pal, x, y, w, "行为与系统");
         y += 22.0;
-        let g2_h = 192.0;
+        let g2_h = 288.0;
         self.draw_card(rt, brush, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + g2_h });
         let is_paused = self
             .paused_before_recording
             .unwrap_or_else(|| self.ctx.hook.is_paused());
-        let toggles: [(&str, bool, WidgetAction); 4] = [
+        let toggles: [(&str, bool, WidgetAction); 5] = [
             ("全屏应用自动放行热键与鼠标触发", cfg.trigger.exempt_fullscreen, WidgetAction::ToggleExemptFullscreen),
             ("点击轮盘外部空白处自动关闭", cfg.trigger.click_outside_to_close, WidgetAction::ToggleClickOutsideToClose),
             ("开机自动启动 OneRing", is_autostart_enabled(), WidgetAction::ToggleAutostart),
             ("暂停全局热键与鼠标监听", is_paused, WidgetAction::TogglePauseHook),
+            ("启用圆心「此刻建议」智能推荐", cfg.recommendation.enabled, WidgetAction::ToggleRecommendationEnabled),
         ];
         for (i, (lbl, on, act)) in toggles.into_iter().enumerate() {
             let ry = y + i as f32 * 48.0;
             self.draw_grouped_toggle_row(rt, brush, pal, x, ry, w, 48.0, lbl, on, act);
-            if i < 3 {
-                self.draw_group_divider(rt, brush, pal, x + 16.0, ry + 48.0, w - 32.0);
-            }
+            self.draw_group_divider(rt, brush, pal, x + 16.0, ry + 48.0, w - 32.0);
         }
+        let rec_src_y = y + 240.0;
+        let rec_on = cfg.recommendation.enabled;
+        let stacky_ready = self.is_stacky_ready();
+        self.draw_text(
+            rt,
+            brush,
+            "推荐数据源",
+            &self.fmt_body(),
+            D2D_RECT_F { left: x + 16.0, top: rec_src_y + 4.0, right: x + w - 318.0, bottom: rec_src_y + 44.0 },
+            if rec_on { pal.text } else { pal.disabled_text },
+        );
+        let rec_sources = [
+            ("自动融合", WidgetAction::SetRecommendationSource(RecommendationSourceMode::Auto), rec_on),
+            ("仅 OneRing", WidgetAction::SetRecommendationSource(RecommendationSourceMode::LocalOnly), rec_on),
+            (
+                "仅 Stacky",
+                WidgetAction::SetRecommendationSource(RecommendationSourceMode::StackyOnly),
+                rec_on && stacky_ready,
+            ),
+        ];
+        let rec_src_idx = match cfg.recommendation.source {
+            RecommendationSourceMode::Auto => 0,
+            RecommendationSourceMode::LocalOnly => 1,
+            RecommendationSourceMode::StackyOnly => 2,
+        };
+        self.draw_segmented_control_with_disabled(
+            rt,
+            brush,
+            pal,
+            D2D_RECT_F { left: x + w - 310.0, top: rec_src_y + 8.0, right: x + w - 16.0, bottom: rec_src_y + 40.0 },
+            &rec_sources,
+            rec_src_idx,
+        );
 
         y += g2_h + 18.0;
 
@@ -1092,12 +1171,15 @@ impl SettingsHost {
         let btn_y = y + 16.0;
         let open_dir_r = D2D_RECT_F { left: x + 16.0, top: btn_y, right: x + 132.0, bottom: btn_y + 32.0 };
         let backup_r = D2D_RECT_F { left: x + 142.0, top: btn_y, right: x + 246.0, bottom: btn_y + 32.0 };
+        let clear_rec_r = D2D_RECT_F { left: x + 256.0, top: btn_y, right: x + 374.0, bottom: btn_y + 32.0 };
         let reset_r = D2D_RECT_F { left: x + w - 134.0, top: btn_y, right: x + w - 16.0, bottom: btn_y + 32.0 };
         self.draw_button(rt, brush, pal, open_dir_r, "打开配置目录", false, false);
         self.draw_button(rt, brush, pal, backup_r, "备份配置…", false, false);
+        self.draw_button(rt, brush, pal, clear_rec_r, "清空推荐记录", false, false);
         self.draw_button(rt, brush, pal, reset_r, "恢复默认设置", false, true);
         self.hits.push(HitZone { rect: open_dir_r, action: WidgetAction::OpenConfigDir });
         self.hits.push(HitZone { rect: backup_r, action: WidgetAction::BackupConfig });
+        self.hits.push(HitZone { rect: clear_rec_r, action: WidgetAction::ClearRecommendationHistory });
         self.hits.push(HitZone { rect: reset_r, action: WidgetAction::ResetAppearanceAndTrigger });
         self.draw_text(
             rt,
@@ -1123,7 +1205,7 @@ impl SettingsHost {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_tab_exempt(
         &mut self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         cfg: &AppConfig,
@@ -1362,7 +1444,7 @@ impl SettingsHost {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_tab_appearance(
         &mut self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         cfg: &AppConfig,
@@ -1490,7 +1572,7 @@ impl SettingsHost {
         self.draw_group_divider(rt, brush, pal, x + 16.0, y + 192.0, w - 32.0);
         self.draw_grouped_toggle_row(
             rt, brush, pal, x, y + 192.0, w, 48.0,
-            "悬停内环显示名称",
+            "悬停内环在圆心显示名称",
             cfg.appearance.show_hover_name,
             WidgetAction::ToggleShowHoverName,
         );
@@ -1545,7 +1627,7 @@ impl SettingsHost {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_submenu_visual_picker(
         &mut self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         current: SubmenuStyle,
@@ -1667,7 +1749,7 @@ impl SettingsHost {
 
     unsafe fn draw_mini_island(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         cx: f32,
@@ -1725,7 +1807,7 @@ impl SettingsHost {
 
     unsafe fn draw_mini_orbital(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         cx: f32,
@@ -1788,7 +1870,7 @@ impl SettingsHost {
 
     unsafe fn draw_mini_drilldown(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         cx: f32,
@@ -1842,7 +1924,7 @@ impl SettingsHost {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_tab_slots(
         &mut self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         cfg: &AppConfig,
@@ -2123,7 +2205,7 @@ impl SettingsHost {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_tab_modules(
         &mut self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         cfg: &AppConfig,
@@ -2153,7 +2235,8 @@ impl SettingsHost {
             108.0
         };
         let fb_card_h = 202.0 + mid_h;
-        let total_content_h = 22.0 + 274.0 + 20.0 + 22.0 + fb_card_h + other_section_h + 14.0;
+        let stacky_card_h = 300.0;
+        let total_content_h = 22.0 + stacky_card_h + 20.0 + 22.0 + fb_card_h + other_section_h + 14.0;
         let max_scroll = (total_content_h - (view_bottom - view_top)).max(0.0);
         self.modules_scroll_y = self.modules_scroll_y.clamp(0.0, max_scroll);
         let sy = -self.modules_scroll_y;
@@ -2167,19 +2250,31 @@ impl SettingsHost {
         // 组 1：Stacky 分类数据源
         self.draw_section_title(rt, brush, pal, x, y, w, "数据源联动 · Stacky");
         y += 22.0;
-        let card_h = 274.0;
+        let card_h = stacky_card_h;
         self.draw_card(rt, brush, pal, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + card_h });
 
         let is_stacky = cfg.slot_source == SlotSourceMode::Stacky;
+        let has_custom_path = cfg
+            .stacky
+            .config_path
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         let status_clone = self.stacky_status.clone();
         let has_err = status_clone.as_ref().and_then(|s| s.error.as_ref()).is_some();
 
         // 行 1：分段切换数据源模式
+        let stacky_ready = self.is_stacky_ready();
+        let stacky_tab_enabled = stacky_ready || is_stacky;
+        let stacky_tab_label = if stacky_tab_enabled {
+            "Stacky 分类模式（只读热同步）"
+        } else {
+            "Stacky 分类模式（未检测到）"
+        };
         let source_modes = [
-            ("独立模式（本地槽位）", WidgetAction::SetSlotSource(SlotSourceMode::Standalone)),
-            ("Stacky 分类模式（只读热同步）", WidgetAction::SetSlotSource(SlotSourceMode::Stacky)),
+            ("独立模式（本地槽位）", WidgetAction::SetSlotSource(SlotSourceMode::Standalone), true),
+            (stacky_tab_label, WidgetAction::SetSlotSource(SlotSourceMode::Stacky), stacky_tab_enabled),
         ];
-        self.draw_segmented_control(
+        self.draw_segmented_control_with_disabled(
             rt,
             brush,
             pal,
@@ -2191,12 +2286,12 @@ impl SettingsHost {
 
         // 行 2：实时连接状态与统计
         let r2_y = y + 60.0;
-        let dot_color = if has_err {
-            pal.danger
-        } else if is_stacky {
-            pal.ok_dot
-        } else {
-            pal.muted
+        let (dot_tone, summary_text) =
+            format_stacky_status_presentation(is_stacky, has_custom_path, status_clone.as_ref());
+        let dot_color = match dot_tone {
+            StackyDotTone::Ok => pal.ok_dot,
+            StackyDotTone::Muted => pal.muted,
+            StackyDotTone::Danger => pal.danger,
         };
         brush.SetColor(&dot_color);
         rt.FillEllipse(
@@ -2207,16 +2302,10 @@ impl SettingsHost {
             },
             brush,
         );
-        let summary_text = if let Some(st) = status_clone.as_ref() {
-            if let Some(ref err) = st.error {
-                err.clone()
-            } else if is_stacky {
-                format!("已接入 · {} 个分类 / {} 个子项（呼出自动热同步）", st.category_count, st.item_count)
-            } else {
-                format!("已就绪 · 检测到 {} 个分类 / {} 个子项", st.category_count, st.item_count)
-            }
-        } else {
-            "未探测配置文件状态".to_string()
+        let text_color = match dot_tone {
+            StackyDotTone::Danger => pal.danger,
+            StackyDotTone::Muted if has_err => pal.muted,
+            _ => pal.text,
         };
         self.draw_text(
             rt,
@@ -2224,7 +2313,7 @@ impl SettingsHost {
             &summary_text,
             &self.fmt_body(),
             D2D_RECT_F { left: x + 34.0, top: r2_y + 8.0, right: x + w - 102.0, bottom: r2_y + 32.0 },
-            if has_err { pal.danger } else { pal.text },
+            text_color,
         );
         let r_ref = D2D_RECT_F { left: x + w - 92.0, top: r2_y + 8.0, right: x + w - 16.0, bottom: r2_y + 34.0 };
         self.draw_button(rt, brush, pal, r_ref, "刷新", false, false);
@@ -2249,20 +2338,36 @@ impl SettingsHost {
         self.hits.push(HitZone { rect: r_rst, action: WidgetAction::ResetStackyConfigPath });
         self.draw_group_divider(rt, brush, pal, x + 16.0, r3_y + 56.0, w - 32.0);
 
-        // 行 4 & 行 5：细项胶囊开关
+        // 行 4 & 行 5：细项胶囊开关（未检测到 Stacky 且处于独立模式时柔和置灰防误导）
         let r4_y = r3_y + 56.0;
-        self.draw_grouped_toggle_row(
+        self.draw_grouped_toggle_row_opt(
             rt, brush, pal, x, r4_y, w, 48.0,
             "隐藏没有任何子项的空分类",
             cfg.stacky.hide_empty_folders,
             WidgetAction::ToggleStackyHideEmpty,
+            stacky_tab_enabled,
         );
         self.draw_group_divider(rt, brush, pal, x + 16.0, r4_y + 48.0, w - 32.0);
-        self.draw_grouped_toggle_row(
+        self.draw_grouped_toggle_row_opt(
             rt, brush, pal, x, r4_y + 48.0, w, 48.0,
             "二级菜单末尾追加「打开分类目录」入口",
             cfg.stacky.show_open_folder_entry,
             WidgetAction::ToggleStackyShowOpenFolder,
+            stacky_tab_enabled,
+        );
+        self.draw_group_divider(rt, brush, pal, x + 16.0, r4_y + 96.0, w - 32.0);
+        self.draw_text(
+            rt,
+            brush,
+            "提示：圆心「此刻建议」支持自动融合 / 仅 OneRing / 仅 Stacky 切换，位于「常规与触发」。",
+            &self.fmt_small(),
+            D2D_RECT_F {
+                left: x + 16.0,
+                top: r4_y + 98.0,
+                right: x + w - 16.0,
+                bottom: r4_y + 120.0,
+            },
+            pal.muted,
         );
 
         y += card_h + 20.0;
@@ -2293,12 +2398,19 @@ impl SettingsHost {
         };
 
         // 行 1：三段式分段控制（自动 / 独立极速 / FileButler）
+        let fb_ready = self.is_filebutler_ready();
+        let fb_tab_enabled = fb_ready || engine_mode == SearchEngineMode::FileButler;
+        let fb_tab_label = if fb_tab_enabled {
+            "FileButler"
+        } else {
+            "FileButler（未检测到）"
+        };
         let engine_modes = [
-            ("自动", WidgetAction::SetSearchEngineMode(SearchEngineMode::Auto)),
-            ("独立极速", WidgetAction::SetSearchEngineMode(SearchEngineMode::Builtin)),
-            ("FileButler", WidgetAction::SetSearchEngineMode(SearchEngineMode::FileButler)),
+            ("自动", WidgetAction::SetSearchEngineMode(SearchEngineMode::Auto), true),
+            ("独立极速", WidgetAction::SetSearchEngineMode(SearchEngineMode::Builtin), true),
+            (fb_tab_label, WidgetAction::SetSearchEngineMode(SearchEngineMode::FileButler), fb_tab_enabled),
         ];
-        self.draw_segmented_control(
+        self.draw_segmented_control_with_disabled(
             rt,
             brush,
             pal,
@@ -2742,6 +2854,19 @@ impl SettingsHost {
             rect: r_test_search,
             action: WidgetAction::TestOpenFileButlerSearch,
         });
+        if !fb_ready && effective == EffectiveSearchEngine::Builtin {
+            let r_pick_fb = D2D_RECT_F {
+                left: x + w - 178.0,
+                top: fb_r5_y + 11.0,
+                right: x + w - 16.0,
+                bottom: fb_r5_y + 41.0,
+            };
+            self.draw_button(rt, brush, pal, r_pick_fb, "指定 FileButler 目录…", false, false);
+            self.hits.push(HitZone {
+                rect: r_pick_fb,
+                action: WidgetAction::PickFileButlerDataDirFromDialog,
+            });
+        }
 
         y += fb_card_h;
 
@@ -2823,7 +2948,7 @@ impl SettingsHost {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_section_title(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         x: f32,
@@ -2844,7 +2969,7 @@ impl SettingsHost {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_group_divider(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         x: f32,
@@ -2864,7 +2989,7 @@ impl SettingsHost {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_toggle_switch(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         right_x: f32,
@@ -2906,11 +3031,28 @@ impl SettingsHost {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_segmented_control(
         &mut self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         rect: D2D_RECT_F,
         items: &[(&str, WidgetAction)],
+        selected_idx: usize,
+    ) {
+        let adapted: Vec<(&str, WidgetAction, bool)> = items
+            .iter()
+            .map(|(l, a)| (*l, a.clone(), true))
+            .collect();
+        self.draw_segmented_control_with_disabled(rt, brush, pal, rect, &adapted, selected_idx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_segmented_control_with_disabled(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        pal: &Palette,
+        rect: D2D_RECT_F,
+        items: &[(&str, WidgetAction, bool)],
         selected_idx: usize,
     ) {
         if items.is_empty() {
@@ -2925,7 +3067,7 @@ impl SettingsHost {
         let pad = 2.5;
         let inner_w = (rect.right - rect.left - pad * 2.0).max(1.0);
         let seg_w = inner_w / items.len() as f32;
-        for (i, (label, act)) in items.iter().enumerate() {
+        for (i, (label, act, enabled)) in items.iter().enumerate() {
             let sr = D2D_RECT_F {
                 left: rect.left + pad + i as f32 * seg_w,
                 top: rect.top + pad,
@@ -2933,9 +3075,14 @@ impl SettingsHost {
                 bottom: rect.bottom - pad,
             };
             let active = i == selected_idx;
-            let hovered = pt_in_rect(self.hover_pos, sr);
+            let hovered = *enabled && pt_in_rect(self.hover_pos, sr);
             if active {
-                brush.SetColor(&pal.pill_thumb);
+                let thumb = if *enabled {
+                    pal.pill_thumb
+                } else {
+                    D2D1_COLOR_F { a: 0.55, ..pal.pill_thumb }
+                };
+                brush.SetColor(&thumb);
                 let srr = D2D1_ROUNDED_RECT { rect: sr, radiusX: 6.0, radiusY: 6.0 };
                 rt.FillRoundedRectangle(&srr, brush);
                 brush.SetColor(&pal.border);
@@ -2947,22 +3094,24 @@ impl SettingsHost {
                     brush,
                 );
             }
-            self.draw_text(
-                rt,
-                brush,
-                label,
-                &self.fmt_btn(),
-                sr,
-                if active { pal.text } else { pal.muted },
-            );
-            self.hits.push(HitZone { rect: sr, action: act.clone() });
+            let fg = if !*enabled {
+                if active { pal.muted } else { pal.disabled_text }
+            } else if active {
+                pal.text
+            } else {
+                pal.muted
+            };
+            self.draw_text(rt, brush, label, &self.fmt_btn(), sr, fg);
+            if *enabled {
+                self.hits.push(HitZone { rect: sr, action: act.clone() });
+            }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_scrollbar(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         x: f32,
@@ -2994,7 +3143,7 @@ impl SettingsHost {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_grouped_stepper_row(
         &mut self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         x: f32,
@@ -3021,7 +3170,7 @@ impl SettingsHost {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_grouped_toggle_row(
         &mut self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         x: f32,
@@ -3032,17 +3181,68 @@ impl SettingsHost {
         enabled: bool,
         action: WidgetAction,
     ) {
+        self.draw_grouped_toggle_row_opt(rt, brush, pal, x, y, w, h, label, enabled, action, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_grouped_toggle_row_opt(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        pal: &Palette,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: &str,
+        enabled: bool,
+        action: WidgetAction,
+        interactive: bool,
+    ) {
         let row_r = D2D_RECT_F { left: x + 2.0, top: y + 2.0, right: x + w - 2.0, bottom: y + h - 2.0 };
-        if pt_in_rect(self.hover_pos, row_r) {
+        if interactive && pt_in_rect(self.hover_pos, row_r) {
             brush.SetColor(&pal.card_hover);
             rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row_r, radiusX: 7.0, radiusY: 7.0 }, brush);
         }
-        self.draw_text(rt, brush, label, &self.fmt_body(), D2D_RECT_F { left: x + 16.0, top: y + 4.0, right: x + w - 72.0, bottom: y + h - 4.0 }, pal.text);
-        self.draw_toggle_switch(rt, brush, pal, x + w - 16.0, y + h * 0.5, enabled);
-        self.hits.push(HitZone { rect: row_r, action });
+        self.draw_text(
+            rt,
+            brush,
+            label,
+            &self.fmt_body(),
+            D2D_RECT_F { left: x + 16.0, top: y + 4.0, right: x + w - 72.0, bottom: y + h - 4.0 },
+            if interactive { pal.text } else { pal.disabled_text },
+        );
+        if interactive {
+            self.draw_toggle_switch(rt, brush, pal, x + w - 16.0, y + h * 0.5, enabled);
+            self.hits.push(HitZone { rect: row_r, action });
+        } else {
+            let sw_w = 34.0;
+            let sw_h = 20.0;
+            let left = x + w - 16.0 - sw_w;
+            let top = y + h * 0.5 - sw_h * 0.5;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left, top, right: left + sw_w, bottom: top + sw_h },
+                radiusX: 10.0,
+                radiusY: 10.0,
+            };
+            brush.SetColor(&D2D1_COLOR_F { a: 0.45, ..pal.surface_subtle });
+            rt.FillRoundedRectangle(&rr, brush);
+            brush.SetColor(&D2D1_COLOR_F { a: 0.45, ..pal.border });
+            rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
+            let knob_cx = if enabled { left + sw_w - 10.0 } else { left + 10.0 };
+            brush.SetColor(&D2D1_COLOR_F { a: 0.35, ..pal.muted });
+            rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: knob_cx, y: y + h * 0.5 },
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                },
+                brush,
+            );
+        }
     }
 
-    unsafe fn draw_card(&self, rt: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, r: D2D_RECT_F) {
+    unsafe fn draw_card(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pal: &Palette, r: D2D_RECT_F) {
         let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 10.0, radiusY: 10.0 };
         brush.SetColor(&pal.card);
         rt.FillRoundedRectangle(&rr, brush);
@@ -3053,7 +3253,7 @@ impl SettingsHost {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_button(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         pal: &Palette,
         r: D2D_RECT_F,
@@ -3095,7 +3295,7 @@ impl SettingsHost {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_text(
         &self,
-        rt: &ID2D1HwndRenderTarget,
+        rt: &ID2D1RenderTarget,
         brush: &ID2D1SolidColorBrush,
         text: &str,
         fmt: &IDWriteTextFormat,
@@ -3261,6 +3461,40 @@ impl SettingsHost {
                     "已关闭点击空白处关闭轮盘".to_string()
                 };
                 self.save_and_notify();
+            }
+            WidgetAction::ToggleRecommendationEnabled => {
+                let enabled = {
+                    let mut cfg = self.ctx.config.lock();
+                    cfg.recommendation.enabled = !cfg.recommendation.enabled;
+                    cfg.recommendation.enabled
+                };
+                self.status_hint = if enabled {
+                    "已启用圆心「此刻建议」智能推荐".to_string()
+                } else {
+                    "已关闭圆心「此刻建议」智能推荐".to_string()
+                };
+                self.save_and_notify();
+            }
+            WidgetAction::SetRecommendationSource(mode) => {
+                if mode == RecommendationSourceMode::StackyOnly && !self.is_stacky_ready() {
+                    self.status_hint = "未检测到 Stacky，无法切换为仅 Stacky 数据源".to_string();
+                    self.request_paint();
+                    return None;
+                }
+                {
+                    let mut cfg = self.ctx.config.lock();
+                    cfg.recommendation.source = mode;
+                }
+                self.status_hint = match mode {
+                    RecommendationSourceMode::Auto => "推荐数据源已切换为：自动融合（本地 + 只读 Stacky）",
+                    RecommendationSourceMode::LocalOnly => "推荐数据源已切换为：仅 OneRing 本地",
+                    RecommendationSourceMode::StackyOnly => "推荐数据源已切换为：仅 Stacky",
+                }
+                .to_string();
+                self.save_and_notify();
+            }
+            WidgetAction::ClearRecommendationHistory => {
+                return Some(PendingSettingsModal::ClearRecommendationHistory { owner: self.hwnd });
             }
             WidgetAction::TogglePauseHook => {
                 let next_paused = !self.ctx.hook.is_paused();
@@ -3559,6 +3793,11 @@ impl SettingsHost {
                 }
             }
             WidgetAction::SetSlotSource(mode) => {
+                if mode == SlotSourceMode::Stacky && !self.is_stacky_ready() {
+                    self.status_hint = "未检测到有效 Stacky 配置文件，请先安装或手动选择路径".to_string();
+                    self.request_paint();
+                    return None;
+                }
                 let changed = {
                     let mut cfg = self.ctx.config.lock();
                     if cfg.slot_source != mode {
@@ -3608,11 +3847,26 @@ impl SettingsHost {
             }
             WidgetAction::RefreshStackyNow => {
                 self.refresh_stacky_cache();
+                let (is_stacky, has_custom_path) = {
+                    let cfg = self.ctx.config.lock();
+                    (
+                        cfg.slot_source == SlotSourceMode::Stacky,
+                        cfg.stacky
+                            .config_path
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty()),
+                    )
+                };
                 if let Some(ref st) = self.stacky_status {
-                    self.status_hint = if let Some(ref err) = st.error {
-                        err.clone()
+                    let (_, msg) =
+                        format_stacky_status_presentation(is_stacky, has_custom_path, Some(st));
+                    self.status_hint = if st.error.is_some() {
+                        msg
                     } else {
-                        format!("已同步 Stacky：{} 个分类 · {} 个子项", st.category_count, st.item_count)
+                        format!(
+                            "已同步 Stacky：{} 个分类 · {} 个子项",
+                            st.category_count, st.item_count
+                        )
                     };
                 }
                 (self.ctx.on_config_changed)();
@@ -3638,6 +3892,11 @@ impl SettingsHost {
                 }
             }
             WidgetAction::SetSearchEngineMode(mode) => {
+                if mode == SearchEngineMode::FileButler && !self.is_filebutler_ready() {
+                    self.status_hint = "未检测到 FileButler 索引库，请先安装或点击下方手动指定目录".to_string();
+                    self.request_paint();
+                    return None;
+                }
                 let changed = {
                     let mut cfg = self.ctx.config.lock();
                     if cfg.quick_search.engine != mode {
@@ -3863,6 +4122,9 @@ impl SettingsHost {
             }
             WidgetAction::TestOpenFileButlerSearch => {
                 return Some(PendingSettingsModal::TestOpenFileButlerSearch);
+            }
+            WidgetAction::CheckForUpdate => {
+                return Some(PendingSettingsModal::CheckForUpdate);
             }
         }
         None
@@ -4228,6 +4490,60 @@ fn resolve_config_dir(config_path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StackyDotTone {
+    Ok,
+    Muted,
+    Danger,
+}
+
+/// 生成「数据源联动 · Stacky」状态圆点与摘要文案，确保独立模式下未安装 Stacky 不误报红错。
+fn format_stacky_status_presentation(
+    is_stacky_mode: bool,
+    has_custom_path: bool,
+    status: Option<&StackyStatusSummary>,
+) -> (StackyDotTone, String) {
+    let Some(st) = status else {
+        return (StackyDotTone::Muted, "未探测配置文件状态".to_string());
+    };
+    if let Some(ref err) = st.error {
+        let is_not_found = err.contains("未找到 Stacky 配置文件");
+        if !is_stacky_mode {
+            let msg = if is_not_found && has_custom_path {
+                "未找到指定的 Stacky 配置文件（独立模式不受影响）".to_string()
+            } else if is_not_found {
+                "未检测到 Stacky（可选联动，不影响独立使用）".to_string()
+            } else {
+                "Stacky 配置暂不可用（独立模式不受影响）".to_string()
+            };
+            return (StackyDotTone::Muted, msg);
+        }
+        let msg = if is_not_found && has_custom_path {
+            "未找到指定的 Stacky 配置文件，请重新选择或恢复默认".to_string()
+        } else if is_not_found {
+            "未找到默认 Stacky 配置文件，请确认已安装或手动指定".to_string()
+        } else {
+            err.clone()
+        };
+        return (StackyDotTone::Danger, msg);
+    }
+
+    if is_stacky_mode {
+        (
+            StackyDotTone::Ok,
+            format!(
+                "已接入 · {} 个分类 / {} 个子项（呼出自动热同步）",
+                st.category_count, st.item_count
+            ),
+        )
+    } else {
+        (
+            StackyDotTone::Muted,
+            format!("已就绪 · 检测到 {} 个分类 / {} 个子项", st.category_count, st.item_count),
+        )
+    }
+}
+
 /// 仅将「外观与材质」及「常规与触发」恢复为出厂默认值，完整保留用户的 `slots` 与 `modules`。
 fn reset_appearance_and_trigger_defaults(cfg: &mut AppConfig) {
     cfg.appearance = AppearanceConfig::default();
@@ -4240,7 +4556,7 @@ fn prompt_rename_dialog(owner: HWND, current: &str) -> Option<String> {
     prompt_text_dialog(owner, "重命名槽位", current)
 }
 
-fn prompt_text_dialog(owner: HWND, title: &str, current: &str) -> Option<String> {
+pub(crate) fn prompt_text_dialog(owner: HWND, title: &str, current: &str) -> Option<String> {
     struct DlgState {
         edit: HWND,
         result: Option<String>,
@@ -4912,6 +5228,16 @@ fn run_pending_settings_modal(modal: Option<PendingSettingsModal>) {
                 open_fn();
             }
         }
+        PendingSettingsModal::CheckForUpdate => {
+            let cb = SETTINGS_HOST.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|h| Arc::clone(&h.ctx.on_check_update)))
+            });
+            if let Some(check_fn) = cb {
+                check_fn();
+            }
+        }
         PendingSettingsModal::OpenFolderPath { owner, path } => {
             let dir_w = HSTRING::from(path.to_string_lossy().as_ref());
             let res = unsafe {
@@ -4963,6 +5289,43 @@ fn run_pending_settings_modal(modal: Option<PendingSettingsModal>) {
                                         host.status_hint = format!("备份配置失败：{e}");
                                     }
                                 }
+                                host.request_paint();
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        PendingSettingsModal::ClearRecommendationHistory { owner } => {
+            let text = HSTRING::from(
+                "将清空 OneRing 本地推荐学习记录与已屏蔽应用列表。\n\n此操作不会影响您的槽位配置或外部 Stacky 数据。是否继续？",
+            );
+            let ans = unsafe {
+                MessageBoxW(
+                    owner,
+                    PCWSTR(text.as_ptr()),
+                    w!("清空推荐记录"),
+                    MB_YESNO | MB_ICONQUESTION,
+                )
+            };
+            if ans == IDYES {
+                let cfg_path = SETTINGS_HOST.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|h| h.ctx.config_path.clone()))
+                });
+                if let Some(config_path) = cfg_path {
+                    let stats_path =
+                        crate::recommendations::resolve_local_usage_stats_path(&config_path);
+                    let res = crate::recommendations::reset_local_usage_stats(&stats_path);
+                    SETTINGS_HOST.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(host) = guard.as_mut() {
+                                host.status_hint = match res {
+                                    Ok(true) => "已清空本地推荐记录与已屏蔽应用".to_string(),
+                                    Ok(false) => "当前没有可清空的本地推荐记录".to_string(),
+                                    Err(e) => format!("清空推荐记录失败：{e}"),
+                                };
                                 host.request_paint();
                             }
                         }
@@ -5326,5 +5689,327 @@ mod tests {
             resolve_config_dir(Path::new("config.json")),
             PathBuf::from(".")
         );
+    }
+
+    #[test]
+    fn stacky_status_presentation_handles_standalone_and_stacky_modes() {
+        // 1. 未探测
+        assert_eq!(
+            format_stacky_status_presentation(false, false, None),
+            (StackyDotTone::Muted, "未探测配置文件状态".to_string())
+        );
+
+        let missing = StackyStatusSummary {
+            config_path: PathBuf::from(r"C:\Users\Demo\AppData\Roaming\Stacky\config.json"),
+            category_count: 0,
+            item_count: 0,
+            error: Some(r"未找到 Stacky 配置文件：C:\Users\Demo\AppData\Roaming\Stacky\config.json".to_string()),
+        };
+        // 2. 独立模式 + 未安装（默认路径）-> 柔和灰点中性提示
+        assert_eq!(
+            format_stacky_status_presentation(false, false, Some(&missing)),
+            (
+                StackyDotTone::Muted,
+                "未检测到 Stacky（可选联动，不影响独立使用）".to_string()
+            )
+        );
+        // 3. 独立模式 + 自定义路径不存在 -> 柔和灰点中性提示
+        assert_eq!(
+            format_stacky_status_presentation(false, true, Some(&missing)),
+            (
+                StackyDotTone::Muted,
+                "未找到指定的 Stacky 配置文件（独立模式不受影响）".to_string()
+            )
+        );
+        // 4. 独立模式 + 解析失败 -> 柔和灰点中性提示
+        let parse_err = StackyStatusSummary {
+            config_path: PathBuf::from("config.json"),
+            category_count: 0,
+            item_count: 0,
+            error: Some("解析 Stacky 配置 JSON 失败：unexpected token".to_string()),
+        };
+        assert_eq!(
+            format_stacky_status_presentation(false, false, Some(&parse_err)),
+            (
+                StackyDotTone::Muted,
+                "Stacky 配置暂不可用（独立模式不受影响）".to_string()
+            )
+        );
+        // 5. Stacky 模式 + 默认/自定义路径不存在 -> 标红简洁提示（不拼长路径）
+        assert_eq!(
+            format_stacky_status_presentation(true, false, Some(&missing)),
+            (
+                StackyDotTone::Danger,
+                "未找到默认 Stacky 配置文件，请确认已安装或手动指定".to_string()
+            )
+        );
+        assert_eq!(
+            format_stacky_status_presentation(true, true, Some(&missing)),
+            (
+                StackyDotTone::Danger,
+                "未找到指定的 Stacky 配置文件，请重新选择或恢复默认".to_string()
+            )
+        );
+        // 6. Stacky 模式 + 解析失败 -> 标红原错误
+        assert_eq!(
+            format_stacky_status_presentation(true, false, Some(&parse_err)),
+            (
+                StackyDotTone::Danger,
+                "解析 Stacky 配置 JSON 失败：unexpected token".to_string()
+            )
+        );
+        // 7. 正常就绪 / 已接入
+        let ok = StackyStatusSummary {
+            config_path: PathBuf::from("config.json"),
+            category_count: 4,
+            item_count: 18,
+            error: None,
+        };
+        assert_eq!(
+            format_stacky_status_presentation(false, false, Some(&ok)),
+            (
+                StackyDotTone::Muted,
+                "已就绪 · 检测到 4 个分类 / 18 个子项".to_string()
+            )
+        );
+        assert_eq!(
+            format_stacky_status_presentation(true, false, Some(&ok)),
+            (
+                StackyDotTone::Ok,
+                "已接入 · 4 个分类 / 18 个子项（呼出自动热同步）".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn render_offscreen_no_third_party_settings_previews() {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, SelectObject, BITMAPINFO,
+            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        };
+
+        let out_dir = std::env::var_os("ONERING_SETTINGS_PREVIEW_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("onering_settings_preview_tmp"));
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        let scale = 1.5f32;
+        let pw = (WIN_BASE_W * scale).round() as usize;
+        let ph = (WIN_BASE_H * scale).round() as usize;
+
+        let make_host = |theme: ThemeMode, tab: SettingsTab, trigger_scroll: f32, modules_scroll: f32| {
+            let mut cfg = AppConfig::default();
+            cfg.appearance.theme = theme;
+            cfg.slot_source = SlotSourceMode::Standalone;
+            cfg.quick_search.engine = SearchEngineMode::Auto;
+            cfg.recommendation.enabled = true;
+            cfg.recommendation.source = RecommendationSourceMode::Auto;
+            cfg.normalize();
+
+            let shared_cfg = Arc::new(Mutex::new(cfg));
+            let trigger_cfg = shared_cfg.lock().trigger.clone();
+            let (hook, _rx) = HookController::start(trigger_cfg).expect("start hook for preview");
+            let hook_arc = Arc::new(hook);
+
+            let host = SettingsHost {
+                hwnd: HWND::default(),
+                ctx: SettingsContext {
+                    config: shared_cfg,
+                    config_path: PathBuf::from(r"C:\Demo\OneRing\config.json"),
+                    hook: Arc::clone(&hook_arc),
+                    on_config_changed: Box::new(|| {}),
+                    on_pause_changed: Box::new(|_| {}),
+                    on_open_search: Arc::new(|| {}),
+                    on_check_update: Arc::new(|| {}),
+                },
+                res: Some(SettingsResources::create().expect("create SettingsResources")),
+                rt: None,
+                brush: None,
+                tab,
+                recording_hotkey: false,
+                recording_wake_slot_id: None,
+                paused_before_recording: None,
+                status_hint: String::new(),
+                scroll_y: 0.0,
+                trigger_scroll_y: trigger_scroll,
+                appearance_scroll_y: 0.0,
+                exempt_scroll_y: 0.0,
+                running_scroll_y: 0.0,
+                modules_scroll_y: modules_scroll,
+                stacky_status: Some(StackyStatusSummary {
+                    config_path: PathBuf::from(r"C:\Users\Demo\AppData\Roaming\Stacky\config.json"),
+                    category_count: 0,
+                    item_count: 0,
+                    error: Some(r"未找到 Stacky 配置文件：C:\Users\Demo\AppData\Roaming\Stacky\config.json".to_string()),
+                }),
+                stacky_preview_slots: Vec::new(),
+                filebutler_status: Some(FileButlerStatusSummary {
+                    data_dir: PathBuf::from(r"C:\Users\Demo\AppData\Roaming\FileButler"),
+                    db_exists: false,
+                    indexed_count: 0,
+                    exe_path: None,
+                    error: Some("未找到 FileButler 索引库".to_string()),
+                }),
+                quick_search_status: Some(QuickSearchStatusSummary {
+                    snapshot_path: PathBuf::from(r"C:\Users\Demo\AppData\Roaming\OneRing\quick_index.bin"),
+                    indexed_count: 4280,
+                    root_count: 4,
+                    scanning: false,
+                    loaded_from_snapshot: true,
+                    error: None,
+                }),
+                selected_exempt_exe: None,
+                running_apps: Vec::new(),
+                selected_slot_id: None,
+                selected_parent_id: None,
+                expanded_parents: std::collections::HashSet::new(),
+                hover_pos: (-1.0, -1.0),
+                hits: Vec::new(),
+            };
+            (host, hook_arc)
+        };
+
+        let render_one = |host: &mut SettingsHost, filename: &str| {
+            unsafe {
+                let mem_dc = CreateCompatibleDC(None);
+                assert!(!mem_dc.0.is_null());
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: pw as i32,
+                        biHeight: -(ph as i32), // top-down
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+                let hbm = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+                    .expect("CreateDIBSection");
+                let old_obj = SelectObject(mem_dc, hbm);
+
+                let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                    pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                    minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+                };
+                let dc_rt = host
+                    .res
+                    .as_ref()
+                    .unwrap()
+                    .d2d_factory
+                    .CreateDCRenderTarget(&rt_props)
+                    .expect("CreateDCRenderTarget");
+                let sub_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: pw as i32,
+                    bottom: ph as i32,
+                };
+                dc_rt.BindDC(mem_dc, &sub_rect).expect("BindDC");
+                dc_rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+                let brush = dc_rt
+                    .CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)
+                    .expect("brush");
+
+                host.paint_to_rt(&dc_rt, &brush, WIN_BASE_W, WIN_BASE_H, scale)
+                    .expect("paint_to_rt");
+
+                let bgra = std::slice::from_raw_parts(bits_ptr as *const u8, pw * ph * 4);
+                let mut rgba_out = vec![0u8; pw * ph * 4];
+                for (dst, src) in rgba_out.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
+                    dst[3] = 255;
+                }
+                crate::engine::renderer::tests::write_rgba_png(
+                    &out_dir.join(filename),
+                    pw as u32,
+                    ph as u32,
+                    &rgba_out,
+                )
+                .expect("write_rgba_png");
+
+                let _ = SelectObject(mem_dc, old_obj);
+                let _ = DeleteObject(hbm);
+                let _ = DeleteDC(mem_dc);
+            }
+        };
+
+        let (mut h1, hk1) = make_host(ThemeMode::Dark, SettingsTab::Trigger, 140.0, 0.0);
+        render_one(&mut h1, "settings_no_3p_trigger_dark.png");
+        assert!(!h1.hits.iter().any(|h| matches!(
+            h.action,
+            WidgetAction::SetRecommendationSource(RecommendationSourceMode::StackyOnly)
+        )));
+        hk1.stop();
+
+        let (mut h2, hk2) = make_host(ThemeMode::Dark, SettingsTab::Modules, 0.0, 0.0);
+        render_one(&mut h2, "settings_no_3p_modules_top_dark.png");
+        assert!(!h2.hits.iter().any(|h| matches!(
+            h.action,
+            WidgetAction::SetSlotSource(SlotSourceMode::Stacky)
+                | WidgetAction::SetSearchEngineMode(SearchEngineMode::FileButler)
+        )));
+        hk2.stop();
+
+        let (mut h3, hk3) = make_host(ThemeMode::Dark, SettingsTab::Modules, 0.0, 260.0);
+        render_one(&mut h3, "settings_no_3p_modules_bottom_dark.png");
+        assert!(!h3.hits.iter().any(|h| matches!(
+            h.action,
+            WidgetAction::SetSearchEngineMode(SearchEngineMode::FileButler)
+        )));
+        hk3.stop();
+
+        let (mut h4, hk4) = make_host(ThemeMode::Light, SettingsTab::Modules, 0.0, 0.0);
+        render_one(&mut h4, "settings_no_3p_modules_top_light.png");
+        assert!(!h4.hits.iter().any(|h| matches!(
+            h.action,
+            WidgetAction::SetSlotSource(SlotSourceMode::Stacky)
+                | WidgetAction::SetSearchEngineMode(SearchEngineMode::FileButler)
+        )));
+        hk4.stop();
+
+        // 若指定了预览导出目录，额外输出 2 张供 README 双卡拼图使用的脱敏展示图（零真实路径）
+        if std::env::var_os("ONERING_SETTINGS_PREVIEW_DIR").is_some() {
+            let (mut sa, hk_a) = make_host(ThemeMode::Dark, SettingsTab::Appearance, 0.0, 0.0);
+            render_one(&mut sa, "settings_showcase_appearance_020.png");
+            hk_a.stop();
+
+            let (mut sm, hk_m) = make_host(ThemeMode::Dark, SettingsTab::Modules, 0.0, 0.0);
+            {
+                let mut cfg = sm.ctx.config.lock();
+                cfg.filebutler.data_dir = Some(r"D:\FileButlerData".to_string());
+                cfg.filebutler.exe_path = Some(r"D:\Apps\FileButler\FileButler.exe".to_string());
+            }
+            sm.stacky_status = Some(StackyStatusSummary {
+                config_path: PathBuf::from(r"%APPDATA%\Stacky\config.json"),
+                category_count: 6,
+                item_count: 28,
+                error: None,
+            });
+            sm.filebutler_status = Some(FileButlerStatusSummary {
+                data_dir: PathBuf::from(r"D:\FileButlerData"),
+                db_exists: true,
+                indexed_count: 142_680,
+                exe_path: Some(PathBuf::from(r"D:\Apps\FileButler\FileButler.exe")),
+                error: None,
+            });
+            render_one(&mut sm, "settings_showcase_modules_020.png");
+            hk_m.stop();
+        }
+
+        if std::env::var_os("ONERING_SETTINGS_PREVIEW_DIR").is_none() {
+            let _ = std::fs::remove_dir_all(&out_dir);
+        }
     }
 }

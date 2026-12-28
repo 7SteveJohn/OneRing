@@ -464,6 +464,80 @@ impl Default for QuickSearchConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateConfig {
+    /// 可选 GitHub Release 下载镜像前缀（如 `https://mirror.example/`）；为空时仅走官方直连。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum RecommendationSourceMode {
+    /// 自动融合：无 Stacky 时纯用 OneRing 本地，有 Stacky 时自动融合两者（只读 Stacky）。
+    Auto,
+    /// 仅使用 OneRing 本地学习记录，不读取 Stacky 统计。
+    LocalOnly,
+    /// 仅使用 Stacky 统计排序（仍尊重在 OneRing 中手动屏蔽的项，绝不写回 Stacky）。
+    StackyOnly,
+}
+
+impl Default for RecommendationSourceMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecommendationConfig {
+    /// 是否启用轮盘圆心「此刻建议」智能推荐（默认开启）。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 推荐统计数据源模式（自动融合 / 仅 OneRing / 仅 Stacky）。
+    #[serde(default)]
+    pub source: RecommendationSourceMode,
+}
+
+impl Default for RecommendationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            source: RecommendationSourceMode::Auto,
+        }
+    }
+}
+
+/// 规范化可选下载镜像前缀：仅接受含非空 host 的 `http://` 或 `https://` 前缀，其余返回 `None`。
+pub fn normalize_mirror_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("https://") {
+                Some(&trimmed[8..])
+            } else if lower.starts_with("http://") {
+                Some(&trimmed[7..])
+            } else {
+                None
+            }
+        })?;
+    let host_part = rest.split(&['/', '?', '#'][..]).next().unwrap_or("").trim();
+    if host_part.is_empty() || host_part.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -481,6 +555,10 @@ pub struct AppConfig {
     pub filebutler: FileButlerIntegrationConfig,
     #[serde(default)]
     pub quick_search: QuickSearchConfig,
+    #[serde(default)]
+    pub update: UpdateConfig,
+    #[serde(default)]
+    pub recommendation: RecommendationConfig,
     #[serde(default)]
     pub slots: Vec<RingSlot>,
     #[serde(default = "default_modules")]
@@ -501,6 +579,8 @@ impl Default for AppConfig {
             stacky: StackyIntegrationConfig::default(),
             filebutler: FileButlerIntegrationConfig::default(),
             quick_search: QuickSearchConfig::default(),
+            update: UpdateConfig::default(),
+            recommendation: RecommendationConfig::default(),
             slots: default_slots(),
             modules: default_modules(),
         }
@@ -805,6 +885,13 @@ impl AppConfig {
             .collect();
         self.quick_search.max_depth = self.quick_search.max_depth.clamp(1, 12);
         self.quick_search.max_entries = self.quick_search.max_entries.clamp(5_000, 300_000);
+
+        // 规范化可选更新镜像前缀
+        self.update.mirror_prefix = self
+            .update
+            .mirror_prefix
+            .as_deref()
+            .and_then(normalize_mirror_prefix);
 
         // 自动清理历史配置中遗留的私人预留占位模块（发布版不包含）
         self.modules.retain(|m| {
@@ -1934,6 +2021,89 @@ mod tests {
         assert_eq!(
             resolve_onering_data_dir_with(Some(&exe_dir), &appdata),
             exe_dir
+        );
+    }
+
+    #[test]
+    fn update_config_backcompat_and_mirror_prefix_normalization() {
+        // 旧版配置缺省 update 字段应正常反序列化且默认为空
+        let legacy_json = r#"{ "version": 2, "slots": [] }"#;
+        let parsed: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.update.mirror_prefix, None);
+
+        // 合法前缀
+        assert_eq!(
+            normalize_mirror_prefix("  https://mirror.example/  "),
+            Some("https://mirror.example/".to_string())
+        );
+        assert_eq!(
+            normalize_mirror_prefix("http://127.0.0.1:8080/gh"),
+            Some("http://127.0.0.1:8080/gh".to_string())
+        );
+        assert_eq!(
+            normalize_mirror_prefix("HTTPS://mirror.example/prefix"),
+            Some("HTTPS://mirror.example/prefix".to_string())
+        );
+
+        // 空值与非法前缀
+        assert_eq!(normalize_mirror_prefix(""), None);
+        assert_eq!(normalize_mirror_prefix("   "), None);
+        assert_eq!(normalize_mirror_prefix("javascript:alert(1)"), None);
+        assert_eq!(normalize_mirror_prefix("file:///C:/temp"), None);
+        assert_eq!(normalize_mirror_prefix("mirror.example"), None);
+        assert_eq!(normalize_mirror_prefix("https://"), None);
+        assert_eq!(normalize_mirror_prefix("https://bad host/path"), None);
+
+        // normalize() 自动清洗非法值
+        let mut cfg = AppConfig::default();
+        cfg.update.mirror_prefix = Some("ftp://invalid.example/".to_string());
+        cfg.normalize();
+        assert_eq!(cfg.update.mirror_prefix, None);
+
+        cfg.update.mirror_prefix = Some("  https://mirror.example/  ".to_string());
+        cfg.normalize();
+        assert_eq!(
+            cfg.update.mirror_prefix.as_deref(),
+            Some("https://mirror.example/")
+        );
+    }
+
+    #[test]
+    fn recommendation_config_legacy_compat_and_camel_case_roundtrip() {
+        // 旧版配置缺省 recommendation 字段时默认开启且为 Auto 模式
+        let legacy_json = r#"{ "version": 2, "slots": [] }"#;
+        let parsed: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.recommendation.enabled);
+        assert_eq!(parsed.recommendation.source, RecommendationSourceMode::Auto);
+
+        // 旧版仅含 enabled 字段时 source 默认为 Auto
+        let partial_json = r#"{ "version": 2, "recommendation": { "enabled": true }, "slots": [] }"#;
+        let partial: AppConfig = serde_json::from_str(partial_json).unwrap();
+        assert_eq!(partial.recommendation.source, RecommendationSourceMode::Auto);
+
+        // recommendation.enabled 与 source 按 camelCase 序列化并可无损往返
+        let mut cfg = AppConfig::default();
+        cfg.recommendation.enabled = false;
+        cfg.recommendation.source = RecommendationSourceMode::LocalOnly;
+        let raw = serde_json::to_string(&cfg).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val["recommendation"]["enabled"], false);
+        assert_eq!(val["recommendation"]["source"], "localOnly");
+        let roundtrip: AppConfig = serde_json::from_str(&raw).unwrap();
+        assert!(!roundtrip.recommendation.enabled);
+        assert_eq!(
+            roundtrip.recommendation.source,
+            RecommendationSourceMode::LocalOnly
+        );
+
+        cfg.recommendation.source = RecommendationSourceMode::StackyOnly;
+        let raw_s = serde_json::to_string(&cfg).unwrap();
+        let val_s: serde_json::Value = serde_json::from_str(&raw_s).unwrap();
+        assert_eq!(val_s["recommendation"]["source"], "stackyOnly");
+        let rt_s: AppConfig = serde_json::from_str(&raw_s).unwrap();
+        assert_eq!(
+            rt_s.recommendation.source,
+            RecommendationSourceMode::StackyOnly
         );
     }
 }

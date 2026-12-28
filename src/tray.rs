@@ -13,7 +13,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuItem, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW,
     PostMessageW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenuEx, IDI_APPLICATION,
-    MF_BYCOMMAND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN,
+    MF_BYCOMMAND, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 
@@ -31,6 +31,7 @@ pub const TRAY_CMD_AUTOSTART: usize = 2003;
 pub const TRAY_CMD_QUIT: usize = 2004;
 pub const TRAY_CMD_TOGGLE_PAUSE: usize = 2005;
 pub const TRAY_CMD_TOGGLE_STACKY: usize = 2006;
+pub const TRAY_CMD_CHECK_UPDATE: usize = 2007;
 
 pub fn is_autostart_enabled() -> bool {
     unsafe {
@@ -200,7 +201,12 @@ impl TrayController {
 }
 
 /// 独立的托盘右键菜单弹出函数：避免在 `TrackPopupMenuEx` 模态消息循环期间长期持有上层 `RefCell` 借用。
-pub fn show_tray_context_menu(hwnd: HWND, paused: bool, stacky_mode: bool) -> usize {
+pub fn show_tray_context_menu(
+    hwnd: HWND,
+    paused: bool,
+    stacky_mode: bool,
+    stacky_available: bool,
+) -> usize {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return 0;
@@ -212,7 +218,17 @@ pub fn show_tray_context_menu(hwnd: HWND, paused: bool, stacky_mode: bool) -> us
             TRAY_CMD_TOGGLE_OVERLAY,
             w!("呼出 / 收起轮盘"),
         );
-        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_TOGGLE_STACKY, w!("使用 Stacky 分类"));
+        let stacky_flags = if !stacky_mode && !stacky_available {
+            MF_STRING | MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        let stacky_label = if !stacky_mode && !stacky_available {
+            w!("使用 Stacky 分类（未检测到）")
+        } else {
+            w!("使用 Stacky 分类")
+        };
+        let _ = AppendMenuW(menu, stacky_flags, TRAY_CMD_TOGGLE_STACKY, stacky_label);
         let _ = CheckMenuItem(
             menu,
             TRAY_CMD_TOGGLE_STACKY as u32,
@@ -248,6 +264,7 @@ pub fn show_tray_context_menu(hwnd: HWND, paused: bool, stacky_mode: bool) -> us
                 })
             .0,
         );
+        let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_CHECK_UPDATE, w!("检查更新"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_QUIT, w!("退出 OneRing"));
 

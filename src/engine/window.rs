@@ -5,9 +5,7 @@ use crate::engine::state::{StateEffect, WheelState};
 use crate::hook::HookController;
 use crate::modules::dispatch_action;
 use crate::polar::{compute_overlay_placement, compute_overlay_size_logical, ScreenRect};
-use crate::stacky::{
-    load_stacky_recommendations, read_stacky_file_stamp, resolve_effective_slots, StackyFileStamp,
-};
+use crate::stacky::{read_stacky_file_stamp, resolve_effective_slots, StackyFileStamp};
 use crate::win32::backdrop::capture_desktop_blurred;
 use crate::win32::dwm_preview::{hide_preview, show_preview, PreviewShowRequest};
 use crate::win32::icons::prewarm_icons;
@@ -115,6 +113,7 @@ const CMD_RENAME: usize = 1002;
 const CMD_UNGROUP: usize = 1003;
 const CMD_OPEN_FOLDER: usize = 1004;
 const CMD_REMOVE: usize = 1005;
+const CMD_DISMISS_RECOMMENDATION: usize = 1006;
 
 /// 计算清澈液态玻璃的 DPI 自适应散焦参数 `(blur_radius, passes)`：
 /// 全分辨率轻度 2-pass 散焦（100% DPI 约 7px，125% 约 9px，150% 约 11px，钳位 5..=12px），
@@ -664,6 +663,18 @@ pub fn sync_overlay_from_config() {
                     is_dark,
                     Some((effective.slots, effective.read_only)),
                 );
+                if !cfg.recommendation.enabled {
+                    host.state.recommendations.clear();
+                    if host.state.expanded_parent_id.as_deref()
+                        == Some(crate::engine::state::HUB_RECOMMEND_PARENT_ID)
+                    {
+                        host.state.outer_open_progress = 0.0;
+                        host.state.hovered_hub = false;
+                        let mut eff = Vec::new();
+                        host.state.exit_drilldown(&mut eff);
+                        let _ = host.apply_effects(eff);
+                    }
+                }
                 prewarm_icons(host.state.all_icon_paths());
                 if host.state.visible {
                     host.ensure_timer();
@@ -764,7 +775,13 @@ impl OverlayHost {
         };
 
         let wins = enumerate_user_windows();
-        let recommendations = load_stacky_recommendations(&cfg.stacky, &self.state.slots, 8);
+        let recommendations = crate::recommendations::load_recommendations(
+            &self.ctx.config_path,
+            &cfg,
+            &self.state.slots,
+            &wins,
+            8,
+        );
         let mut all_for_map = self.state.slots.clone();
         all_for_map.extend(recommendations.iter().cloned());
         let window_map = map_windows_to_slots(&all_for_map, &wins);
@@ -1011,6 +1028,48 @@ impl OverlayHost {
         pending
     }
 
+    fn record_launch_target_usage(&self, target: &str) {
+        let enabled = self.ctx.config.lock().recommendation.enabled;
+        if !enabled {
+            return;
+        }
+        let stats_path =
+            crate::recommendations::resolve_local_usage_stats_path(&self.ctx.config_path);
+        crate::recommendations::record_app_usage(&stats_path, target);
+    }
+
+    fn find_launch_target_for_hwnd(&self, hwnd_val: isize) -> Option<String> {
+        let slot_matches = |slot_id: &str| {
+            self.state
+                .window_map
+                .get(slot_id)
+                .is_some_and(|wins| wins.iter().any(|w| w.hwnd == hwnd_val))
+        };
+        // 按槽位稳定顺序查找，避免直接遍历 HashMap 导致多槽位共享进程时记录目标随机漂移
+        for slot in self.state.slots.iter().filter(|s| s.enabled) {
+            if let crate::config::SlotAction::LaunchApp { target, .. } = &slot.action {
+                if slot_matches(&slot.id) {
+                    return Some(target.clone());
+                }
+            }
+            for child in slot.children.iter().filter(|c| c.enabled) {
+                if let crate::config::SlotAction::LaunchApp { target, .. } = &child.action {
+                    if slot_matches(&child.id) {
+                        return Some(target.clone());
+                    }
+                }
+            }
+        }
+        for rec in &self.state.recommendations {
+            if let crate::config::SlotAction::LaunchApp { target, .. } = &rec.action {
+                if slot_matches(&rec.id) {
+                    return Some(target.clone());
+                }
+            }
+        }
+        None
+    }
+
     /// 在持有 `OVERLAY_HOST` 借用期间仅准备菜单元数据，不进入模态 `TrackPopupMenuEx`，
     /// 彻底避免右键菜单打开时按 Esc / 滚轮 / 热键重入触发 `RefCell` `BorrowMutError`。
     fn prepare_slot_context_menu(
@@ -1019,7 +1078,17 @@ impl OverlayHost {
         parent_id: Option<&str>,
         screen_pos: (i32, i32),
     ) -> Option<PendingSlotMenu> {
-        let Some(slot) = find_slot(&self.state.slots, slot_id).cloned() else {
+        let is_recommendation = parent_id == Some(crate::engine::state::HUB_RECOMMEND_PARENT_ID);
+        let slot_opt = if is_recommendation {
+            self.state
+                .recommendations
+                .iter()
+                .find(|r| r.id == slot_id)
+                .cloned()
+        } else {
+            find_slot(&self.state.slots, slot_id).cloned()
+        };
+        let Some(slot) = slot_opt else {
             self.state.context_menu_open = false;
             return None;
         };
@@ -1031,6 +1100,7 @@ impl OverlayHost {
             slot,
             screen_pos,
             read_only: self.state.slots_read_only,
+            is_recommendation,
         })
     }
 
@@ -1049,7 +1119,7 @@ impl OverlayHost {
                 self.apply_effects(effects)
             }
             CMD_RENAME => {
-                if menu.parent_id.is_some() {
+                if !menu.is_recommendation && menu.parent_id.is_some() {
                     let eff = self.state.begin_inline_edit(&menu.slot_id);
                     self.apply_effects(eff)
                 } else {
@@ -1057,9 +1127,13 @@ impl OverlayHost {
                 }
             }
             CMD_UNGROUP => {
-                if let Some(pid) = menu.parent_id.as_deref() {
-                    let eff = self.state.ungroup_slot_action(pid, &menu.slot_id);
-                    self.apply_effects(eff)
+                if !menu.is_recommendation {
+                    if let Some(pid) = menu.parent_id.as_deref() {
+                        let eff = self.state.ungroup_slot_action(pid, &menu.slot_id);
+                        self.apply_effects(eff)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -1082,8 +1156,53 @@ impl OverlayHost {
                 self.apply_effects(eff)
             }
             CMD_REMOVE => {
-                let eff = self.state.remove_slot_with_undo(&menu.slot_id);
-                self.apply_effects(eff)
+                if !menu.is_recommendation {
+                    let eff = self.state.remove_slot_with_undo(&menu.slot_id);
+                    self.apply_effects(eff)
+                } else {
+                    None
+                }
+            }
+            CMD_DISMISS_RECOMMENDATION => {
+                if let crate::config::SlotAction::LaunchApp { target, .. } = &menu.slot.action {
+                    let stats_path = crate::recommendations::resolve_local_usage_stats_path(
+                        &self.ctx.config_path,
+                    );
+                    if let Err(e) =
+                        crate::recommendations::dismiss_recommendation(&stats_path, target)
+                    {
+                        self.state.push_toast(format!("保存屏蔽状态失败: {e}"));
+                    } else {
+                        let target_key = crate::launcher::normalize_path_key(
+                            &crate::launcher::expand_env_vars(target),
+                        );
+                        self.state.recommendations.retain(|r| match &r.action {
+                            crate::config::SlotAction::LaunchApp { target: t, .. } => {
+                                crate::launcher::normalize_path_key(
+                                    &crate::launcher::expand_env_vars(t),
+                                ) != target_key
+                            }
+                            _ => true,
+                        });
+                        // 无条件重置悬停索引，避免删除推荐项后残留越界或错位悬停态
+                        self.state.hovered_outer_idx = None;
+                        let mut collapse_effects = Vec::new();
+                        if self.state.recommendations.is_empty()
+                            && self.state.expanded_parent_id.as_deref()
+                                == Some(crate::engine::state::HUB_RECOMMEND_PARENT_ID)
+                        {
+                            self.state.outer_open_progress = 0.0;
+                            self.state.hovered_hub = false;
+                            self.state.exit_drilldown(&mut collapse_effects);
+                        } else {
+                            self.state.rebuild_outer_layout();
+                        }
+                        let _ = self.apply_effects(collapse_effects);
+                        self.state
+                            .push_toast(format!("已不再推荐「{}」", menu.slot.label));
+                    }
+                }
+                None
             }
             _ => None,
         };
@@ -1161,6 +1280,7 @@ impl OverlayHost {
                                 if has_any_process_window_for_target(target, match_exe.as_deref()) {
                                     self.hide_immediately();
                                     if send_wake_hotkey(&hk) {
+                                        self.record_launch_target_usage(target);
                                         continue;
                                     }
                                 }
@@ -1171,6 +1291,7 @@ impl OverlayHost {
                                 target,
                                 match_exe.as_deref(),
                             ) {
+                                self.record_launch_target_usage(target);
                                 continue;
                             }
 
@@ -1178,6 +1299,7 @@ impl OverlayHost {
                                 find_remembered_tray_window(target, match_exe.as_deref())
                             {
                                 if activate_window(remembered_hwnd).is_ok() {
+                                    self.record_launch_target_usage(target);
                                     continue;
                                 }
                             }
@@ -1186,6 +1308,7 @@ impl OverlayHost {
                                 find_hidden_tray_window(target, match_exe.as_deref())
                             {
                                 if activate_window(hidden_hwnd).is_ok() {
+                                    self.record_launch_target_usage(target);
                                     continue;
                                 }
                             }
@@ -1229,10 +1352,16 @@ impl OverlayHost {
                         (self.ctx.on_open_search)(None);
                     } else if !res.ok {
                         self.state.push_toast(res.message);
+                    } else if let crate::config::SlotAction::LaunchApp { target, .. } = &action {
+                        self.record_launch_target_usage(target);
                     }
                 }
                 StateEffect::ActivateWindow(hwnd_val) => {
-                    let _ = activate_window(hwnd_val);
+                    if activate_window(hwnd_val).is_ok() {
+                        if let Some(target) = self.find_launch_target_for_hwnd(hwnd_val) {
+                            self.record_launch_target_usage(&target);
+                        }
+                    }
                 }
                 StateEffect::ShowPreview {
                     target_hwnd,
@@ -1306,6 +1435,7 @@ struct PendingSlotMenu {
     slot: crate::config::RingSlot,
     screen_pos: (i32, i32),
     read_only: bool,
+    is_recommendation: bool,
 }
 
 fn popup_slot_context_menu(req: &PendingSlotMenu) -> usize {
@@ -1314,20 +1444,37 @@ fn popup_slot_context_menu(req: &PendingSlotMenu) -> usize {
             return 0;
         };
         let _ = AppendMenuW(menu, MF_STRING, CMD_LAUNCH, w!("启动 / 打开"));
-        if !req.read_only && req.parent_id.is_some() {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_RENAME, w!("原地重命名"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_UNGROUP, w!("移出至内环"));
-        }
-        if matches!(
-            req.slot.action,
-            crate::config::SlotAction::LaunchApp { .. }
-                | crate::config::SlotAction::OpenPath { .. }
-        ) {
-            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_FOLDER, w!("打开所在位置"));
-        }
-        if !req.read_only {
+        if req.is_recommendation {
+            if matches!(
+                req.slot.action,
+                crate::config::SlotAction::LaunchApp { .. }
+                    | crate::config::SlotAction::OpenPath { .. }
+            ) {
+                let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_FOLDER, w!("打开所在位置"));
+            }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_REMOVE, w!("移除槽位（可撤销）"));
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_DISMISS_RECOMMENDATION,
+                w!("不再推荐此应用"),
+            );
+        } else {
+            if !req.read_only && req.parent_id.is_some() {
+                let _ = AppendMenuW(menu, MF_STRING, CMD_RENAME, w!("原地重命名"));
+                let _ = AppendMenuW(menu, MF_STRING, CMD_UNGROUP, w!("移出至内环"));
+            }
+            if matches!(
+                req.slot.action,
+                crate::config::SlotAction::LaunchApp { .. }
+                    | crate::config::SlotAction::OpenPath { .. }
+            ) {
+                let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_FOLDER, w!("打开所在位置"));
+            }
+            if !req.read_only {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_STRING, CMD_REMOVE, w!("移除槽位（可撤销）"));
+            }
         }
 
         let _ = SetForegroundWindow(req.hwnd);

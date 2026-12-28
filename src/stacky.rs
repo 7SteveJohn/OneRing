@@ -6,11 +6,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const HALF_LIFE_SECS: f64 = 7.0 * 24.0 * 3600.0;
-const SLOT_HALF_LIFE_SECS: f64 = 14.0 * 24.0 * 3600.0;
-const GLOBAL_WEIGHT: f64 = 0.4;
-const SLOT_WEIGHT: f64 = 0.6;
-const RECOMMEND_MIN_SCORE: f64 = 0.12;
+pub(crate) const HALF_LIFE_SECS: f64 = 7.0 * 24.0 * 3600.0;
+pub(crate) const SLOT_HALF_LIFE_SECS: f64 = 14.0 * 24.0 * 3600.0;
+pub(crate) const GLOBAL_WEIGHT: f64 = 0.4;
+pub(crate) const SLOT_WEIGHT: f64 = 0.6;
+pub(crate) const RECOMMEND_MIN_SCORE: f64 = 0.12;
 
 const DOC_EXTS: &[&str] = &[
     "txt", "md", "log", "ini", "cfg", "json", "yaml", "yml", "xml", "csv", "pdf", "doc", "docx",
@@ -447,6 +447,7 @@ pub fn stacky_category_name_from_slot_id(slot_id: &str) -> Option<&str> {
     slot_id.strip_prefix("stacky-cat:")
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct UsageStatEntry {
     #[serde(default)]
@@ -470,7 +471,7 @@ pub fn resolve_stacky_usage_stats_path(cfg: &StackyIntegrationConfig) -> PathBuf
         .unwrap_or_else(|| PathBuf::from(".usage_stats.json"))
 }
 
-fn decay_score(score: f64, elapsed_secs: f64, half_life: f64) -> f64 {
+pub(crate) fn decay_score(score: f64, elapsed_secs: f64, half_life: f64) -> f64 {
     if elapsed_secs <= 0.0 {
         score
     } else {
@@ -478,7 +479,7 @@ fn decay_score(score: f64, elapsed_secs: f64, half_life: f64) -> f64 {
     }
 }
 
-fn is_recommendable_slot(slot: &RingSlot) -> bool {
+pub(crate) fn is_recommendable_slot(slot: &RingSlot) -> bool {
     let target = match &slot.action {
         SlotAction::LaunchApp { target, .. } => target.as_str(),
         _ => return false,
@@ -501,6 +502,8 @@ fn is_recommendable_slot(slot: &RingSlot) -> bool {
 }
 
 /// 纯函数：复刻 Stacky `usage_tracker.py` 的半衰期 + 4 时段加权推荐算法，从候选槽位中选出此刻最常使用的 Top N 应用。
+/// 运行时主路径已由 `crate::recommendations` 融合引擎接管，保留本函数以兼容既有单测。
+#[allow(dead_code)]
 pub fn compute_recommendations_from_stats(
     stats_json: &str,
     slots: &[RingSlot],
@@ -573,6 +576,8 @@ pub fn compute_recommendations_from_stats(
 }
 
 /// 严格只读加载 Stacky `.usage_stats.json` 并计算「此刻建议」推荐应用列表（绝不写盘、零常驻线程）。
+/// 运行时主路径已由 `crate::recommendations::load_recommendations` 接管，保留本函数以维持向后兼容。
+#[allow(dead_code)]
 pub fn load_stacky_recommendations(
     cfg: &StackyIntegrationConfig,
     slots: &[RingSlot],
